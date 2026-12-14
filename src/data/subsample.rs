@@ -50,9 +50,12 @@ pub fn mix(mut z: u64) -> u64 {
 /// 某一行在这棵树里的哈希。device 侧用同一个式子。
 #[inline]
 pub fn row_hash(row: u64, seed: u64, tree: u64) -> u64 {
-    mix(seed
-        ^ tree.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(23)
-        ^ row.wrapping_mul(0xD6E8_FEB8_6659_FD93))
+    mix(tree_key(seed, tree) ^ row.wrapping_mul(0xD6E8_FEB8_6659_FD93))
+}
+
+#[inline]
+pub(crate) fn tree_key(seed: u64, tree: u64) -> u64 {
+    seed ^ tree.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(23)
 }
 
 /// 把 `rate` 折成整数阈值:`row_hash >> 11 < threshold` 即选中。

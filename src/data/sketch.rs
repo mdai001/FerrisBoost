@@ -45,6 +45,14 @@ impl Entry {
     }
 }
 
+/// Reuse the two temporary summaries within a column batch. No scratch is
+/// retained per feature, or after the worker has finished the batch.
+#[derive(Default)]
+pub(crate) struct SketchScratch {
+    summary: Vec<Entry>,
+    merged: Vec<Entry>,
+}
+
 /// 单个特征的草图。
 pub struct FeatureSketch {
     /// 未排序的新输入。攒满 limit 个才建 summary。
@@ -119,6 +127,19 @@ impl FeatureSketch {
     /// NaN 直接丢弃 —— 缺失值不参与分箱,训练时走 default direction,
     /// 不占 bin。这一点和 XGBoost 一致。
     pub fn push(&mut self, value: f32, weight: f32) {
+        if self.append(value, weight) {
+            self.drain_buffer(&mut SketchScratch::default());
+        }
+    }
+
+    pub(crate) fn push_buffered(&mut self, value: f32, weight: f32, scratch: &mut SketchScratch) {
+        if self.append(value, weight) {
+            self.drain_buffer(scratch);
+        }
+    }
+
+    #[inline]
+    fn append(&mut self, value: f32, weight: f32) -> bool {
         if let Some(cat) = &mut self.cat {
             if !value.is_nan() {
                 if crate::categorical::invalid_code(value) {
@@ -127,53 +148,43 @@ impl FeatureSketch {
                     cat.max_code = cat.max_code.max(value as i32);
                 }
             }
-            return;
+            return false;
         }
         if value.is_nan() || weight <= 0.0 {
-            return;
+            return false;
         }
         self.total_weight += weight;
         self.buffer.push((value, weight));
-        if self.buffer.len() >= self.limit {
-            self.drain_buffer();
-        }
+        self.buffer.len() >= self.limit
     }
 
-    fn drain_buffer(&mut self) {
+    fn drain_buffer(&mut self, scratch: &mut SketchScratch) {
         if self.buffer.is_empty() {
             return;
         }
-        let mut pairs = std::mem::take(&mut self.buffer);
-        let summary = compress(&build_summary(&mut pairs), self.limit);
-        self.buffer = pairs;
+        // A drain holds at most limit pairs. Building it cannot increase
+        // the count, so there is no first-level compression or copy.
+        build_summary(&mut self.buffer, &mut scratch.summary);
         self.buffer.clear();
-        self.insert_level(summary);
-    }
-
-    /// 把一个 summary 放进层级结构。同层已占用就合并晋升。
-    fn insert_level(&mut self, mut cur: Vec<Entry>) {
-        let mut lvl = 0;
-        loop {
-            if lvl == self.levels.len() {
-                self.levels.push(Some(cur));
+        let mut cur = std::mem::take(&mut scratch.summary);
+        for level in &mut self.levels {
+            let Some(mut existing) = level.take() else {
+                *level = Some(compact_summary(cur));
                 return;
-            }
-            match self.levels[lvl].take() {
-                None => {
-                    self.levels[lvl] = Some(cur);
-                    return;
-                }
-                Some(existing) => {
-                    cur = compress(&merge_entries(&existing, &cur), self.limit);
-                    lvl += 1;
-                }
+            };
+            merge_into(&existing, &cur, &mut scratch.merged);
+            compress_into(&scratch.merged, self.limit, &mut cur);
+            existing.clear();
+            if existing.capacity() > scratch.summary.capacity() {
+                scratch.summary = existing;
             }
         }
+        self.levels.push(Some(compact_summary(cur)));
     }
 
     /// 把所有层合并成一个 summary。查询和 merge 前都要先做这一步。
     fn collapse(&mut self) -> &[Entry] {
-        self.drain_buffer();
+        self.drain_buffer(&mut SketchScratch::default());
 
         let mut acc: Vec<Entry> = Vec::new();
         for lv in self.levels.drain(..).flatten() {
@@ -185,7 +196,10 @@ impl FeatureSketch {
         }
 
         if !acc.is_empty() {
-            self.levels.push(Some(compress(&acc, self.limit)));
+            if acc.len() > self.limit {
+                acc = compress(&acc, self.limit);
+            }
+            self.levels.push(Some(compact_summary(acc)));
         }
 
         self.levels
@@ -302,10 +316,11 @@ fn midpoint(a: f32, b: f32) -> f32 {
 }
 
 /// 把 (value, weight) 列表变成有序 summary,相同值合并。
-fn build_summary(pairs: &mut [(f32, f32)]) -> Vec<Entry> {
+fn build_summary(pairs: &mut [(f32, f32)], out: &mut Vec<Entry>) {
     pairs.sort_unstable_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
 
-    let mut out = Vec::with_capacity(pairs.len());
+    out.clear();
+    out.reserve(pairs.len());
     let mut acc = 0.0f32;
     let mut i = 0;
     while i < pairs.len() {
@@ -323,7 +338,14 @@ fn build_summary(pairs: &mut [(f32, f32)]) -> Vec<Entry> {
         });
         acc += w;
     }
-    out
+}
+
+// Keep low-cardinality columns from pinning a full-width temporary buffer.
+fn compact_summary(mut entries: Vec<Entry>) -> Vec<Entry> {
+    if entries.len() < entries.capacity() / 2 {
+        entries.shrink_to_fit();
+    }
+    entries
 }
 
 /// 归并两个有序 summary,重算 rmin/rmax。
@@ -332,14 +354,18 @@ fn build_summary(pairs: &mut [(f32, f32)]) -> Vec<Entry> {
 /// 走过的权重。这是排名区间能跨草图正确传递的原因,也是整个可合并
 /// 性质的数学基础。
 fn merge_entries(a: &[Entry], b: &[Entry]) -> Vec<Entry> {
-    if a.is_empty() {
-        return b.to_vec();
-    }
-    if b.is_empty() {
-        return a.to_vec();
-    }
+    let mut out = Vec::new();
+    merge_into(a, b, &mut out);
+    out
+}
 
-    let mut out = Vec::with_capacity(a.len() + b.len());
+fn merge_into(a: &[Entry], b: &[Entry], out: &mut Vec<Entry>) {
+    out.clear();
+    if a.is_empty() || b.is_empty() {
+        out.extend_from_slice(if a.is_empty() { b } else { a });
+        return;
+    }
+    out.reserve(a.len() + b.len());
     let (mut i, mut j) = (0usize, 0usize);
     let (mut pass_a, mut pass_b) = (0.0f32, 0.0f32);
 
@@ -374,22 +400,17 @@ fn merge_entries(a: &[Entry], b: &[Entry]) -> Vec<Entry> {
         }
     }
 
-    dedup_same_value(out)
-}
-
-fn dedup_same_value(entries: Vec<Entry>) -> Vec<Entry> {
-    let mut out: Vec<Entry> = Vec::with_capacity(entries.len());
-    for e in entries {
-        match out.last_mut() {
-            Some(last) if last.value == e.value => {
-                last.weight += e.weight;
-                last.rmin = last.rmin.min(e.rmin);
-                last.rmax = last.rmax.max(e.rmax);
-            }
-            _ => out.push(e),
+    // dedup_by passes the later entry first. Keep the earlier value
+    // (including its sign for zero) and combine weights in merge order.
+    out.dedup_by(|next, first| {
+        if first.value != next.value {
+            return false;
         }
-    }
-    out
+        first.weight += next.weight;
+        first.rmin = first.rmin.min(next.rmin);
+        first.rmax = first.rmax.max(next.rmax);
+        true
+    });
 }
 
 /// 压缩到 max_size 个条目。
@@ -402,14 +423,22 @@ fn dedup_same_value(entries: Vec<Entry>) -> Vec<Entry> {
 ///
 /// 首尾必须保留:它们是特征的最小值和最大值,丢了会让分箱边界越界。
 fn compress(entries: &[Entry], max_size: usize) -> Vec<Entry> {
+    let mut out = Vec::new();
+    compress_into(entries, max_size, &mut out);
+    out
+}
+
+fn compress_into(entries: &[Entry], max_size: usize, out: &mut Vec<Entry>) {
+    out.clear();
     let n = entries.len();
     if n <= max_size {
-        return entries.to_vec();
+        out.extend_from_slice(entries);
+        return;
     }
 
     let total = entries[n - 1].rmax;
     let slots = max_size - 1;
-    let mut out = Vec::with_capacity(max_size);
+    out.reserve(max_size);
     out.push(entries[0]);
     let mut taken = 0usize;
 
@@ -431,7 +460,6 @@ fn compress(entries: &[Entry], max_size: usize) -> Vec<Entry> {
     if taken < n - 1 {
         out.push(entries[n - 1]);
     }
-    out
 }
 
 /// 全部特征的草图集合。
@@ -550,6 +578,10 @@ impl SketchSet {
         BinCuts::new(values, offsets).with_categorical(&categorical)
     }
 }
+
+#[cfg(test)]
+#[path = "sketch/reuse_tests.rs"]
+mod reuse_tests;
 
 #[cfg(test)]
 mod tests {

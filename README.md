@@ -3,9 +3,12 @@
 FerrisBoost is a Rust-backed gradient-boosted tree library for large tabular
 data. It uses a column-blocked histogram engine and provides XGBoost-compatible model
 interchange for supported objectives, with a Python API using familiar parameter
-names. Training semantics can differ for some objectives; see the API How-To.
-Training runs on one selected GPU at a time. Multi-GPU support is future 1.0 work
-and is not implemented.
+names. Training semantics can differ for some objectives. See the
+[Python API How-To](https://github.com/mdai001/FerrisBoost/blob/develop/documents/howto.md).
+
+**Vulkan support is in development.** The stable 0.1.1.post1 wheels support
+CPU and NVIDIA CUDA. Vulkan training and prediction are available for
+testing in the 0.2.0rc1 pre-release wheels.
 
 FerrisBoost is an independent, column-blocked gradient boosting implementation
 licensed under Apache 2.0. It provides XGBoost-compatible model interchange for
@@ -16,46 +19,54 @@ affiliated with or endorsed by the XGBoost project or its maintainers.
 
 In large-scale GBDT workflows, GPU acceleration is frequently bottlenecked not by GPU compute kernels, but by host-memory overhead, data ingest, and rigid memory limits. FerrisBoost focuses on reducing ingest, memory, and execution overhead in large tabular workflows:
 
-- **Eliminating Host-Memory Bottlenecks & Slow Setup**: In XGBoost, GPU training often incurs high host memory and multi-pass materialization when constructing a `DMatrix`, `QuantileDMatrix`, or data iterator. FerrisBoost streams and quantizes directly from Parquet or CSV in Rust, making setup **2–4× faster** while cutting peak host RAM by **2–3×** (`0.29–0.47× XGBoost`).
+- **Direct file ingest**. FerrisBoost reads and quantizes Parquet or CSV in Rust. Training can start from files without constructing a separate input matrix. See the [timing and memory comparison](#performance-vs-xgboost).
 - **Memory-bounded multi-file Parquet training**: Lists, directories, and globs of Parquet files can use `cache_budget_bytes` to bound the in-memory quantized feature-block cache; the cache moves to local disk when its payload exceeds the budget. Set the budget to zero to force disk use. `cache_path` persists and reuses the quantized training cache across processes. This budget covers feature blocks, not total process RSS or GPU residency. Multi-file Parquet without these options continues to use the ordinary in-memory quantized route.
-- **Streaming Training Beyond GPU Memory**: A small GPU can train data larger than its memory. The memory planner keeps as many column blocks resident on the GPU as the budget allows and streams the remaining blocks during split search, down to pure streaming when VRAM is tight. The plan is fixed for the whole run, with no manual chunking, external-memory iterators or batch tuning, and models are identical across plans.
-- **Physically Selective Column Sampling**: On the column-major GPU path, `colsample_bytree` builds compact selected-feature histograms over unchanged resident blocks. Unselected features are omitted from histogram initialization, accumulation, subtraction, and device-to-host output without rematerializing resident data for each tree.
-- **Optimized for Wide Data (High Feature Counts)**: Datasets with hundreds or thousands of features (wide tables) severely strain GPU histogram construction and setup time. FerrisBoost's **column-blocked histogram engine** tiles features into cache-conscious blocks, ensuring bounded GPU-memory planning, strong cache locality, and sustained throughput on high-dimensional datasets.
-- **Single-GPU training**: Training targets one selected GPU per job (`device="cuda"` or `device="cuda:N"`). Multi-GPU support is future 1.0 work.
-- **Deterministic Parity & Flexible Math Modes**: FerrisBoost provides deterministic training semantics. Use `gpu_math="exact"` (default) for byte-identical CPU/GPU models, or `gpu_math="fast"` for maximum GPU throughput; `fast` is deterministic but does not guarantee byte-identical CPU/GPU models.
-- **File-First Rust Data Pipeline**: Train directly from Parquet, CSV, or CSV.gz (single or partitioned files), pandas DataFrames, PyArrow tables, or NumPy arrays without constructing an intermediate `DMatrix`, `QuantileDMatrix`, or custom iterator. **Parquet is the recommended file format** for production and repeated training or prediction because it preserves typed schemas, supports efficient column projection, and avoids CSV text-parsing overhead. CSV and CSV.gz remain fully supported compatibility inputs for existing pipelines. The Rust CSV path reuses schema preflight, computes cuts and the exact row count on its first pass, then extracts labels and quantizes directly into final column-major buffers on its second pass. File prediction can stream deterministic CPU results directly into one Parquet output without materializing a full NumPy result.
+- **[Optional Vulkan acceleration](#vulkan-training-and-prediction) (in development)**. On Linux and Windows, you can test Vulkan for training and prediction on compatible GPUs. You can combine GPUs from different vendors on the same machine.
+- **Column-first streaming**. CUDA and Vulkan can train on datasets larger than GPU memory. At least one column block and its working buffers must fit.
+- **Column sampling**. Set `colsample_bytree` to use a fraction of the features for each tree. This can reduce training work on wide tables.
+- **Input formats**. Use Parquet, CSV, CSV.gz, pandas, PyArrow or NumPy. Parquet is recommended for repeated training and prediction. File predictions can be written directly to Parquet.
 
 ## Performance vs XGBoost
 
-FerrisBoost focuses its performance engineering on GPU acceleration, memory efficiency, and data pipelining. The CPU engine is the reference implementation with the supported exactness contract.
+**XGBoost CUDA = 1.0×** for each metric. Results for the 0.2.0rc1 development build are preliminary.
+Each range spans HIGGS and Epsilon, with two runs per dataset. We divided
+each FerrisBoost 0.2.0rc1 measurement by the archived XGBoost 3.4.1 CUDA
+median for the same dataset. Lower time and memory ratios are better.
 
-The following ratios compare FerrisBoost with the corresponding XGBoost backend on standardized HIGGS and Epsilon Parquet workloads, with XGBoost 3.4.1. Timing and memory values are **FerrisBoost / XGBoost**, so values below `1.0×` favor FerrisBoost. Accuracy is also **FerrisBoost / XGBoost**, where values close to `1.0×` indicate equivalent predictive quality.
+| GPU backend | Setup | Training | Setup + training | Peak host RAM | Active VRAM |
+|---|---:|---:|---:|---:|---:|
+| CUDA exact | 0.25–0.86× | 0.37–1.17× | 0.27–0.93× | 0.26–0.48× | 0.81–1.37× |
+| CUDA fast | 0.24–0.87× | 0.34–0.47× | 0.25–0.78× | 0.26–0.38× | 0.55–1.26× |
+| Vulkan exact (in development) | 0.26–0.89× | 0.46–0.77× | 0.29–0.87× | 0.27–0.42× | 0.47–0.77× |
 
-| Workload | FerrisBoost backend | Setup time | Training time | Setup + training | Peak host RAM | RAM + active VRAM | Accuracy |
-|---|---|---:|---:|---:|---:|---:|---:|
-| HIGGS, narrow Parquet | CPU | **0.38×** | **0.84×** | **0.68×** | **0.45×** | — | 0.9998× |
-| HIGGS, narrow Parquet | GPU exact | **0.46×** | 1.44× | **0.65×** | **0.47×** | **0.72×** | 0.9995× |
-| HIGGS, narrow Parquet | GPU fast | **0.45×** | **0.73×** | **0.51×** | **0.36×** | **0.68×** | 0.9995× |
-| Epsilon, wide Parquet | CPU | **0.27×** | **0.53×** | **0.44×** | **0.29×** | — | 0.9987× |
-| Epsilon, wide Parquet | GPU exact | **0.28×** | **0.38×** | **0.29×** | **0.32×** | **0.43×** | 0.9996× |
-| Epsilon, wide Parquet | GPU fast | **0.28×** | **0.37×** | **0.29×** | **0.33×** | **0.44×** | 0.9996× |
+CUDA exact and Vulkan produced identical models and held-out predictions.
+Held-out accuracy was **0.999–1.000×** that of XGBoost CUDA.
 
-On these workloads, FerrisBoost used approximately **0.27–0.46×** XGBoost setup time, **0.29–0.47×** peak host RAM, and **0.43–0.72×** combined RAM plus active VRAM on GPU. CPU training used **0.53–0.84×** XGBoost CPU training time and GPU-fast training **0.37–0.73×** XGBoost GPU training time. Accuracy ratios remained within **0.9987–0.9998×** of XGBoost.
+Both benchmarks used the same Parquet splits, 100 rounds, depth 6 and
+255 bins. Setup covers data preparation, including matrix creation for XGBoost.
+Training includes deferred GPU initialization and excludes setup and prediction.
+Active VRAM measures the sampled peak above idle. The November 2026
+XGBoost archive lacks full hardware and driver details, so these ratios are approximate.
 
-These ratios describe the tested workloads and hardware, not universal performance guarantees. These historical measurements predate 0.1.1. Setup includes input processing, quantization, planner initialization, and initial GPU preparation. Combined memory is an observed secondary footprint indicator, not a hard memory-budget guarantee. Training uses row and column subsampling of 0.6. Metric scoring is excluded from training time. GPU memory remains adaptive: full residency is used when possible, with hybrid or streaming execution under tighter budgets.
+**Historical CPU results (XGBoost CPU = 1.0×).** FerrisBoost training time
+was **0.53–0.84×** across these workloads. CPU results predate this candidate.
 
 ## Install
 
-Install the portable wheel from [PyPI](https://pypi.org/project/ferrisboost/). Wheels support Python 3.9 or later on x86-64 Linux (glibc 2.34 or later) and Windows.
+Install the portable wheel from [PyPI](https://pypi.org/project/ferrisboost/). Wheels support CPython 3.9 or later on x86-64 Linux (glibc 2.34 or later) and x86-64 Windows.
 
 ```bash
 pip install ferrisboost
 ```
 
-One wheel, CPU and NVIDIA GPU support. GPU acceleration is optional; CPU training and inference work without NVIDIA hardware or drivers.
+GPU acceleration is optional. CPU training and prediction work without GPU drivers.
+To try Vulkan, install the release candidate with
+`pip install ferrisboost==0.2.0rc1` or, on compatible x86-64-v3 systems,
+`pip install ferrisboost-v3==0.2.0rc1`. Choose one distribution per environment.
+Vulkan requires a Vulkan 1.1 or newer loader and a compatible driver for each GPU.
 
-The bundled GPU kernels use PTX 8.0 and target compute capability 7.5 or newer
-(Turing-class devices, including 20-series GPUs and T4, or later). GPU use requires a driver
+The bundled CUDA kernels use PTX 8.0 and target compute capability 7.5 or newer
+(Turing-class devices, including 20-series GPUs and T4, or later). CUDA use requires a driver
 compatible with CUDA 12.0: Linux driver 525.60.13 or newer, or Windows/WSL host
 driver 527.41 or newer. The wheel bundles the PTX kernels, so a local CUDA
 Toolkit is not required; systems with CUDA 13 remain compatible when the driver
@@ -86,12 +97,16 @@ python -m venv .venv
 . .venv/bin/activate
 python -m pip install --upgrade pip "maturin>=1.16,<2"
 
-# CPU-only build:
+# Python build without CUDA:
 maturin develop --release
 
 # CUDA GPU-enabled build (Turing+ / sm_75+; precompiled PTX bundled, CUDA toolkit not required):
 maturin develop --release --features "cuda,python,pyo3/extension-module"
 ```
+
+Both builds include [Vulkan training and prediction](https://github.com/mdai001/FerrisBoost/blob/develop/documents/howto.md#vulkan-training-and-gpu-prediction).
+To use Vulkan, install the system Vulkan loader and a compatible driver for
+each selected GPU. No Python Vulkan bindings or installation extras are required.
 
 ## Quick start
 
@@ -120,7 +135,7 @@ prediction = model.predict("test.parquet", predict_threads=0)
 model.save_model("model.json")
 ```
 
-Train on GPU:
+Train on one CUDA GPU:
 
 ```python
 # Enable GPU training on a selected device with device="cuda" (or "cuda:0", "cuda:1"):
@@ -136,14 +151,55 @@ model = fb.train(
 )
 ```
 
-- **`device`**: One selected GPU per job (`device="cuda"` or `device="cuda:N"`); multi-GPU support is future 1.0 work.
-- **Adaptive VRAM**: Automatically selects a stable full-residency, hybrid-residency, or streaming plan based on dataset shape and the available VRAM budget.
-- **`colsample_bytree`**: Selects a deterministic feature subset per tree. Column-major GPU execution uses that subset as the logical histogram execution/output width while preserving the physical resident-block layout and model compatibility.
-- **`gpu_math`**: `"exact"` (default) guarantees byte-by-byte exact CPU reproducibility; `"fast"` is deterministic but does not guarantee byte-identical CPU/GPU models.
+- **`device`** selects one CUDA GPU with `"cuda"` or `"cuda:N"`.
+- **`gpu_memory_budget`** sets the training budget in bytes. By default, CUDA uses available GPU memory with safety headroom.
+- **`colsample_bytree`** selects a deterministic subset of features for each tree.
+- **`gpu_math`** defaults to `"exact"`. CUDA also supports `"fast"` for eligible objectives. Fast mode is deterministic but can produce different model bytes from CPU training.
 - **`grow_policy`**: `depthwise` is the default. `lossguide` splits the highest-gain eligible leaf, and `symmetric` applies one shared split per level. [Tree growth parameters](https://github.com/mdai001/FerrisBoost/blob/develop/documents/howto.md#tree-growth-and-feature-interactions).
 - **`nthread`**: `0` selects available physical CPU parallelism.
 - **Prediction CPU threads**: `model.predict(..., predict_threads=0)` uses process-aware automatic CPU parallelism independently of training `nthread`; a positive value overrides it.
-- **GPU prediction**: `model.predict(..., use_gpu=True)` opts into single-GPU inference, including categorical models and `base_margin`. The compact tree model is uploaded lazily and cached for reuse; small or transfer-heavy batches automatically remain on CPU.
+- **CUDA prediction** with `model.predict(..., use_gpu=True)` lets FerrisBoost keep small or transfer-heavy batches on CPU.
+
+**Automatic GPU planning.** FerrisBoost adapts CUDA and Vulkan training to
+the dataset and available GPU memory. Leave the defaults in place or set
+`gpu_memory_budget` to limit training buffers per GPU. See the
+[GPU options](https://github.com/mdai001/FerrisBoost/blob/develop/documents/howto.md#vulkan-training-and-gpu-prediction).
+
+### Vulkan training and prediction
+
+**In development.** These examples require the [0.2.0rc1 wheels](#install) or a compatible source build.
+
+Call `fb.list_gpus()` to see GPUs visible to CUDA or Vulkan. Each entry
+contains a name and the selectors available for that GPU, for example
+`"cuda:0"` and `"vulkan:1"`. A missing selector is `None`.
+Use `fb.vulkan_devices()` for the Vulkan adapter indices and types.
+
+The `"vulkan"` selector prefers one discrete GPU. Select a specific adapter
+with `"vulkan:N"` or combine GPUs from different vendors on the same host
+with a selector such as `"vulkan:0,1"`. CUDA and Vulkan indices can differ.
+
+```python
+import ferrisboost as fb
+
+for gpu in fb.list_gpus():
+    print(gpu["name"], gpu["cuda"], gpu["vulkan"])
+
+device = "vulkan"
+model = fb.train(
+    {"device": device, "objective": "binary:logistic"},
+    "train.parquet", label="target", num_boost_round=100,
+)
+scores = model.predict("test.parquet", device=device)
+```
+
+Vulkan training uses `gpu_math="exact"`. The native model API predicts on
+the CPU by default. Pass `device` to `model.predict()` or
+`model.predict_to_parquet()` to use Vulkan. For leaf indices, use
+`model.predict(..., pred_leaf=True)`. The scikit-learn estimators use
+the selected Vulkan device for `predict`, `predict_proba` where available,
+and `apply`.
+
+### Multi-file training
 
 Multi-file and partitioned datasets (list of files, directory, or glob pattern):
 
@@ -226,41 +282,48 @@ model = fb.train(
 )
 ```
 
-For scikit-learn pipelines, use `FerrisBoostClassifier`, `FerrisBoostRegressor` and `FerrisBoostRanker`, which follow the `XGBClassifier` / `XGBRegressor` / `XGBRanker` interface. Feature importance (`model.get_score()`) and SHAP values (`model.predict(X, pred_contribs=True)`) work on any model, including models loaded from XGBoost.
+For scikit-learn pipelines, use `FerrisBoostClassifier`, `FerrisBoostRegressor` and `FerrisBoostRanker`, which provide familiar scikit-learn interfaces. For supported tree models, including models imported from XGBoost, use `model.get_score()` for feature importance and `model.predict(X, pred_contribs=True)` for SHAP values.
 
 ### XGBoost Interchange
 
-Because FerrisBoost models are serialized to standard XGBoost-compatible JSON:
+FerrisBoost exchanges JSON models with XGBoost for supported objectives
+and `gbtree` models with scalar leaves. For example, using the NumPy
+arrays from the example above:
 
-- A FerrisBoost GPU-trained model can be loaded by XGBoost on CPU or GPU:
-  ```python
-  import xgboost as xgb
+```python
+import xgboost as xgb
 
-  booster = xgb.Booster(model_file="fb_gpu_model.json")
-  preds = booster.predict(xgb.DMatrix(X))
-  ```
+model = fb.train({"objective": "binary:logistic"}, X, label=y)
+model.save_model("model.json")
+booster = xgb.Booster(model_file="model.json")
+preds = booster.predict(xgb.DMatrix(X))
+```
 
-- Similarly, FerrisBoost can load models originally trained by XGBoost (`fb.Model.load_model("xgb_model.json")`), predict with them on CPU or GPU, and continue training them (`init_model=`).
+Use `fb.Model.load_model("xgb_model.json")` to load a compatible XGBoost
+model. For file prediction or continuation from an imported model, save
+it with feature names. Otherwise, pass arrays in the original feature order.
 
-FerrisBoost prediction is independent of the training backend. CPU prediction parallelizes deterministic row ranges with `predict_threads=0` by default. CUDA-enabled builds can opt into single-GPU prediction with `use_gpu=True`; repeated calls reuse a lazy compact device model. File prediction validates the complete model schema, then materializes only features used by the trees. The canonical model feature IDs are never rewritten: compact IDs exist only in the cached inference representation, preserving save/load and XGBoost compatibility. A transfer-aware selector keeps small or transfer-heavy batches on CPU. CPU single-thread, CPU multi-thread, and GPU outputs preserve the same row order and prediction bits for the same model.
+Choose a prediction device independently of the training backend.
+Prediction defaults to CPU with automatic thread selection. In CUDA builds,
+`use_gpu=True` lets FerrisBoost choose CPU or CUDA for ordinary scoring.
+In 0.2.0rc1, pass an explicit `device` to choose a particular GPU. File prediction
+validates the input schema and preserves row order.
 
-File-to-file CPU scoring is also available through `Model.predict_to_parquet()`; it uses bounded batches, preserves canonical input order, and writes `float32` prediction columns (one per class or quantile for multi-output models) without collecting the complete result in Python memory.
+File-to-file scoring with `Model.predict_to_parquet()` defaults to CPU. It uses bounded batches, preserves canonical input order, and writes `float32` predictions (one column for class indices, one per class for probabilities or multiclass margins, one per quantile for quantile models) without collecting the complete result in Python memory.
 
 ### Objectives and metrics
 
-Supported objectives include `binary:logistic`, `reg:squarederror`, `count:poisson`, `reg:gamma`, `reg:tweedie`, `reg:pseudohubererror`, `reg:quantileerror`, `multi:softprob`, `multi:softmax`, `rank:ndcg`, `rank:pairwise`, and `rank:map`, plus `reg:logistic`, `binary:logitraw`, `binary:hinge`, `reg:squaredlogerror`, `reg:absoluteerror`, `reg:expectileerror`, `survival:cox`, and `survival:aft`. Survival objectives use CPU and CUDA exact; CUDA fast is unsupported. See the Python API How-To for objective details and compatibility. Supported `eval_metric` values include `rmse`, `mae`, `mape`, `mphe`, `rmsle`, `expectile`, `logloss`, `error`, `error@t`, `auc`, `aucpr`, `poisson-nloglik`, `gamma-nloglik`, `gamma-deviance`, `tweedie-nloglik@rho`, `quantile`, `cox-nloglik`, `aft-nloglik`, `interval-regression-accuracy`, `mlogloss`, `merror`, and ranking `ndcg`, `map`, and `pre` (with `@k`).
+Supported objectives include `binary:logistic`, `reg:squarederror`, `count:poisson`, `reg:gamma`, `reg:tweedie`, `reg:pseudohubererror`, `reg:quantileerror`, `multi:softprob`, `multi:softmax`, `rank:ndcg`, `rank:pairwise`, and `rank:map`, plus `reg:logistic`, `binary:logitraw`, `binary:hinge`, `reg:squaredlogerror`, `reg:absoluteerror`, `reg:expectileerror`, `survival:cox`, and `survival:aft`. Survival objectives support CPU, CUDA exact and the experimental Vulkan exact backend. See the Python API How-To for objective details and compatibility. Supported `eval_metric` values include `rmse`, `mae`, `mape`, `mphe`, `rmsle`, `expectile`, `logloss`, `error`, `error@t`, `auc`, `aucpr`, `poisson-nloglik`, `gamma-nloglik`, `gamma-deviance`, `tweedie-nloglik@rho`, `quantile`, `cox-nloglik`, `aft-nloglik`, `interval-regression-accuracy`, `mlogloss`, `merror`, and ranking `ndcg`, `map`, and `pre` (with `@k`).
 
-`fb.CustomMetric` adds batched Python evaluation metrics to `eval_metric`, including with custom objectives and scikit-learn estimators. Callbacks receive raw margins, labels, optional weights, and query offsets for ranking. They run on the host during CPU and CUDA training.
+`fb.CustomMetric` adds batched Python evaluation metrics to `eval_metric`, including with custom objectives and scikit-learn estimators. Callbacks receive raw margins, labels, optional weights, and query offsets for ranking. These callbacks run on the CPU for all training backends.
 See [Custom evaluation metrics](https://github.com/mdai001/FerrisBoost/blob/develop/documents/howto.md#custom-evaluation-metrics) for weighting and early stopping.
 
 ### Known limitations
 
-* **GPU inference:** prediction currently targets GPU 0 only and uses a bounded single-stream staging path. Multi-stream H2D/kernel overlap remains future optimization work.
-* **Bins and categories:** `max_bin` is at most 65535, and a categorical feature has at most 65,534 categories (codes `0..=65533`).
-* **Explanations:** SHAP values, interactions, and leaf indices run on the GPU with `use_gpu=True` (bit-identical to the CPU); the device path uses GPU 0 only.
-* **Multi-GPU:** training and prediction currently use at most one selected GPU per job; multi-GPU execution is future 1.0 work and is not implemented.
-
-These are performance and feature limitations, not correctness failures. Future work includes GPU inference pipeline overlap and multi-GPU support.
+* **CUDA:** training and prediction use one GPU per call. The `use_gpu=True` prediction option targets GPU 0.
+* **Training bins and categories:** `max_bin` is at most 65535, and a categorical feature has at most 65,534 categories (codes `0..=65533`).
+* **Vulkan:** training supports `gpu_math="exact"` on one host. Leave `device_quantize` unset for automatic selection or set it to `False`. Fast mode and forced device quantization require CUDA.
+* **Explanations:** SHAP values and interactions run on CPU or CUDA GPU 0. CUDA leaf-index prediction also requires GPU 0.
 
 ## Learn more
 
@@ -270,11 +333,23 @@ Source code: [github.com/mdai001/FerrisBoost](https://github.com/mdai001/FerrisB
 
 See the [Python API How-To](https://github.com/mdai001/FerrisBoost/blob/develop/documents/howto.md) for installation details,
 Parquet/CSV input formats, validation, early stopping, model persistence,
-logging, and the complete parameter reference.
+logging, [GPU training](https://github.com/mdai001/FerrisBoost/blob/develop/documents/howto.md#train-on-gpu),
+[prediction](https://github.com/mdai001/FerrisBoost/blob/develop/documents/howto.md#prediction), and the
+[parameter reference](https://github.com/mdai001/FerrisBoost/blob/develop/documents/howto.md#supported-parameters).
 
 ## Changelog
 
 See the [Python API How-To](https://github.com/mdai001/FerrisBoost/blob/develop/documents/howto.md) for details.
+
+### 0.2.0rc1 (pre-release)
+
+- Added `fb.list_gpus()` to list local GPUs and their CUDA and Vulkan device selectors.
+- Added experimental [Vulkan training and prediction](#vulkan-training-and-prediction) to both Python wheel variants. Use `fb.vulkan_devices()` to find local adapters and `device` to select one or more GPUs, including GPUs from different vendors.
+- Added explicit prediction devices for `Model.predict` and `Model.predict_to_parquet`. Vulkan supports scores, raw margins and leaf indices through `Model.predict` and leaf indices through scikit-learn `apply`.
+- CUDA and Vulkan now adjust training settings automatically to the dataset and available GPU memory.
+- Improved Vulkan training on large datasets and fixed a problem reading streamed columns.
+- Restored feature names when loading a named booster into a scikit-learn estimator. Classifier continuation now checks the label mapping of a supplied estimator.
+- Updated `serde_json` to 1.0.157 for model JSON handling.
 
 ### 0.1.1.post1
 
@@ -308,7 +383,7 @@ FerrisBoost 0.0.9 adds the API and features below.
 - Added `reg:logistic`, `binary:logitraw`, `binary:hinge`, `reg:squaredlogerror`, `reg:absoluteerror`, and scalar `reg:expectileerror` on CPU and CUDA exact/fast.
 - Added `survival:cox` and `survival:aft` on CPU and CUDA exact. Survival objectives explicitly reject CUDA fast; AFT supports exact, left-, right-, and interval-censored targets. Cox uses weighted grouped Breslow risk sets and tied-event handling that differ from XGBoost; see the [How-To](documents/howto.md#survival-objectives).
 - Added Rust custom `Metric` and scalar `CustomObjective` extension points with Python batch adapters. Python custom objectives require `objective="reg:squarederror"` and support CPU/CUDA exact; CUDA fast, multiclass, ranking, and arbitrary custom prediction links are unsupported.
-- CPU prediction reuses scheduling metadata for repeated small-batch calls and reduces missing-value scan overhead. Accepted workload-scoped GPU changes coalesce split-input uploads, mask numeric split candidates at initialization, and parallelize CUDA fast gradient sampling for large rows; these do not imply a general speedup.
+- Reduced overhead for repeated small-batch CPU predictions and improved GPU training on selected workloads.
 
 ### 0.0.8
 

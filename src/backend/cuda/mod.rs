@@ -24,7 +24,7 @@ pub use train_ctx::{
     GpuBlockSession, GpuHostMemoryBudget, GpuMemoryBudget, GpuPartitionSession, GpuRowSpan,
     GpuSegmentTiming, GpuTrainCtx, RankDeviceInputs,
 };
-pub(crate) use train_ctx::{GpuSplitGroup, GpuSplitLevel, GpuSplitResult};
+pub(crate) use train_ctx::{GpuSplitGroup, GpuSplitLevel, GpuSplitResult, SplitRetention};
 
 const HISTOGRAM_PTX: &str = include_str!("histogram.ptx");
 
@@ -53,6 +53,23 @@ fn ensure_cuda_driver(device_ordinal: usize) -> Result<()> {
         let _ = DRIVER_PRESENT.set(());
     }
     Ok(())
+}
+
+#[cfg(feature = "python")]
+pub(crate) fn discover() -> Result<Vec<(usize, String, [u8; 16])>> {
+    use cudarc::driver::result::{device, init};
+    ensure_cuda_driver(0)?;
+    init()?;
+    let mut devices = Vec::new();
+    for i in 0..device::get_count()? {
+        let Ok(dev) = device::get(i) else { continue };
+        let name = device::get_name(dev).unwrap_or_else(|_| format!("CUDA GPU {i}"));
+        let uuid = device::get_uuid(dev)
+            .map(|id| id.bytes.map(|byte| byte as u8))
+            .unwrap_or_default();
+        devices.push((i as usize, name, uuid));
+    }
+    Ok(devices)
 }
 
 pub(crate) fn cuda_context(device_ordinal: usize) -> Result<Arc<CudaContext>> {

@@ -112,6 +112,15 @@ const _: () = {
     assert!(std::mem::align_of::<GradPair>() == std::mem::align_of::<f32>());
 };
 
+#[cfg(any(feature = "cuda", feature = "python"))]
+impl GradPair {
+    pub(crate) fn flatten(pairs: &[Self]) -> &[f32] {
+        // SAFETY: repr(C), and the size/alignment checks above exclude padding.
+        // Both fields are f32 and the returned borrow is tied to the source.
+        unsafe { std::slice::from_raw_parts(pairs.as_ptr().cast::<f32>(), pairs.len() * 2) }
+    }
+}
+
 impl std::ops::AddAssign for GradPair {
     fn add_assign(&mut self, rhs: Self) {
         self.grad += rhs.grad;
@@ -513,7 +522,7 @@ pub struct TrainParams {
     ///
     /// 显存吃紧、更看重「能装下多少数据」的场景可以显式关掉。
     pub device_quantize: Option<bool>,
-    /// 一次 GPU histogram launch 合并多少个 `Accumulate` 节点。`None` = 默认 16。
+    /// 一次 GPU histogram launch 合并多少个 `Accumulate` 节点。`None` 按 16 个节点预留预算，压缩节约的空间可用于扩大批次。
     ///
     /// **它改变内存计划,所以才暴露成参数**(和 `hist_streams`、
     /// `device_quantize` 同一条判据):批内每个节点要一份独立的直方图切片,

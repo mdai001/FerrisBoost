@@ -22,6 +22,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
 import numpy as np
@@ -29,8 +30,25 @@ import numpy as np
 from . import _core
 from ._core import CustomMetric, CustomObjective, Model
 
-__all__ = ["train", "Model", "CustomMetric", "CustomObjective", "__version__"]
+__all__ = ["train", "Model", "CustomMetric", "CustomObjective", "vulkan_devices", "list_gpus", "__version__"]
 __version__ = _core.__version__
+
+
+def list_gpus() -> list[dict[str, str | None]]:
+    """List visible GPUs with CUDA and Vulkan selectors, or None for a missing backend.
+
+    This best-effort query skips unavailable backends and CPU Vulkan adapters.
+    It returns [] when neither backend reports GPUs. A card can appear twice
+    if the drivers cannot identify it unambiguously. Enumeration alone does
+    not check training support or available memory.
+    """
+    return _core._list_gpus()
+
+
+def vulkan_devices():
+    """Enumerate local compute adapters. Use their indices in device="vulkan:N[,M]"."""
+    return _core._vulkan_devices()
+
 
 _SKLEARN_NAMES = ("FerrisBoostClassifier", "FerrisBoostRegressor", "FerrisBoostRanker")
 
@@ -246,9 +264,9 @@ def _normalize_params(params: Mapping[str, Any], num_boost_round: int) -> dict[s
             )
     if out["device"] is not None:
         d = str(out["device"])
-        if d not in ("cpu", "cuda", "gpu") and not d.startswith("cuda:"):
+        if d not in ("cpu", "cuda", "gpu", "vulkan") and not d.startswith(("cuda:", "vulkan:")):
             raise ValueError(
-                f'device must be "cpu", "cuda" or "cuda:N", got {d!r}'
+                f'device must be "cpu", "cuda[:N]", or "vulkan[:N[,M]]", got {d!r}'
             )
         out["device"] = d
     if out["grow_policy"] not in ("depthwise", "lossguide", "symmetric"):
@@ -1170,7 +1188,7 @@ def train(
 
     `init_model`(训练继续;XGBoost 的写法 `xgb_model=` 同样接受):已有的 FerrisBoost `Model`、FerrisBoost / XGBoost 模型 JSON 的路径,
     或 `xgboost.Booster`。训练从该模型在新数据(和每个验证集)上的预测起步,沿用它的
-    `base_score` 和 objective,`num_boost_round` 棵**新**树接在它后面;objective / num_class /
+    `base_score` 和 objective,最多再训练 `num_boost_round` 轮;objective / num_class /
     特征数 / 特征名 / 类别特征不一致会报错。分箱边界按新数据重新采样(旧树用的是浮点阈值,
     所以旧树的预测不依赖新边界)。`evals_result` 只含新的轮次;早停的 `best_iteration` 是
     整个模型里的绝对轮次。文件入口按**列名**绑定到模型的特征名(列序随意),所以模型要有
@@ -1181,6 +1199,9 @@ def train(
     if prior is not None:
         params = _adopt_prior_params(params, prior)
     p = _normalize_params(params, num_boost_round)
+    # Keep Vulkan optional and release idle prediction buffers ahead of GPU planning.
+    if p["device"] not in (None, "cpu"):
+        _core._drain_vulkan()
     k_out = _num_outputs(p)
     specs = _as_path_specs(data)
     aft = p["objective"] == "survival:aft"

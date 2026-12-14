@@ -10,6 +10,8 @@
 //! .cu 内部,签名不变。
 
 pub mod cpu;
+#[cfg(feature = "python")]
+pub(crate) mod vulkan;
 
 #[cfg(feature = "cuda")]
 pub mod cuda;

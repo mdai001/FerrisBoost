@@ -142,6 +142,12 @@ _PARAM_MAP = {
 }
 
 _IMPORTANCE_TYPES = ("weight", "gain", "cover", "total_gain", "total_cover")
+_REGRESSION_OBJECTIVES = frozenset({
+    "reg:absoluteerror", "reg:expectileerror", "reg:squaredlogerror",
+    "reg:logistic", "reg:squarederror", "reg:gamma", "reg:tweedie",
+    "reg:pseudohubererror", "reg:quantileerror", "count:poisson",
+    "survival:aft", "survival:cox",
+})
 
 
 def _check_X(est: Any, X: Any, y: Any = None, *, reset: bool, **kwargs: Any):
@@ -593,11 +599,10 @@ class _FerrisBoostBase(BaseEstimator):
         kind = self.importance_type or "gain"
         if kind not in _IMPORTANCE_TYPES:
             raise ValueError(f"importance_type must be one of {_IMPORTANCE_TYPES}, got {kind!r}")
-        score = self.get_booster().get_score(importance_type=kind)
-        # The booster is trained from arrays, so its keys are positional (f0, f1, ...).
-        out = np.array(
-            [score.get(f"f{i}", 0.0) for i in range(self.n_features_in_)], dtype=np.float32
-        )
+        model = self.get_booster()
+        score = model.get_score(importance_type=kind)
+        names = model.feature_names or [f"f{i}" for i in range(self.n_features_in_)]
+        out = np.array([score.get(name, 0.0) for name in names], dtype=np.float32)
         total = out.sum()
         return out / total if total > 0 else out
 
@@ -622,6 +627,7 @@ class _FerrisBoostBase(BaseEstimator):
         X, _, _ = self._prepare_X(X, reset=False)
         return self._Booster.predict(
             np.ascontiguousarray(X, dtype=np.float32),
+            device=self.device,
             output_margin=output_margin,
             iteration_range=self._iteration_range(iteration_range),
             missing=self.missing,
@@ -642,6 +648,7 @@ class _FerrisBoostBase(BaseEstimator):
         return self._Booster.predict(
             np.ascontiguousarray(X, dtype=np.float32),
             pred_leaf=True,
+            device=self.device if self.device and self.device.startswith("vulkan") else None,
             iteration_range=self._iteration_range(iteration_range),
             missing=self.missing,
         )
@@ -653,6 +660,16 @@ class _FerrisBoostBase(BaseEstimator):
 
     def _load_booster(self, fname: str | os.PathLike) -> Model:
         return Model.load_model(os.fspath(fname), quiet=True)
+
+    def _install_booster(self, booster: Model) -> None:
+        self._Booster = booster
+        self.n_features_in_ = booster.n_features
+        if booster.feature_names:
+            self.feature_names_in_ = np.asarray(booster.feature_names, dtype=object)
+        else:
+            self.__dict__.pop("feature_names_in_", None)
+        self.evals_result_ = {}
+        self.__dict__.pop("_cat_levels_", None)
 
     def __getstate__(self) -> dict[str, Any]:
         state = self.__dict__.copy()
@@ -804,12 +821,16 @@ class FerrisBoostRegressor(RegressorMixin, _FerrisBoostBase):
 
     def load_model(self, fname: str | os.PathLike) -> FerrisBoostRegressor:
         """读 XGBoost 兼容的 JSON(也能读 XGBoost 训的单输出回归模型)。"""
-        self._Booster = self._load_booster(fname)
-        if self._Booster.num_class > 1 and self._Booster.objective != "reg:quantileerror":
-            raise ValueError("This is a multiclass model; use FerrisBoostClassifier.load_model")
-        self.n_features_in_ = self._Booster.n_features
-        self.evals_result_ = {}
-        self.__dict__.pop("_cat_levels_", None)
+        booster = self._load_booster(fname)
+        if (
+            booster.objective not in _REGRESSION_OBJECTIVES
+            or (booster.num_class > 1 and booster.objective != "reg:quantileerror")
+        ):
+            raise ValueError(
+                f"{booster.objective} is not a regression or survival model; "
+                "use FerrisBoostClassifier.load_model or FerrisBoostRanker.load_model"
+            )
+        self._install_booster(booster)
         return self
 
 
@@ -844,6 +865,13 @@ class FerrisBoostClassifier(ClassifierMixin, _FerrisBoostBase):
 
         if y is None:
             raise ValueError("This FerrisBoostClassifier estimator requires y to be passed, but the target y is None.")
+        prior_classes = getattr(init_model, "classes_", None)
+        if prior_classes is not None:
+            incoming_classes = np.unique(np.asarray(y))
+            if not np.array_equal(incoming_classes, np.asarray(prior_classes)):
+                raise ValueError(
+                    "continued classifier labels must match init_model.classes_ exactly"
+                )
         X, y, flags = self._prepare_X(X, y, reset=True, prior=init_model, dtype=np.float32)
         check_classification_targets(y)
         classes, encoded = np.unique(y, return_inverse=True)
@@ -951,13 +979,10 @@ class FerrisBoostClassifier(ClassifierMixin, _FerrisBoostBase):
         name = booster.objective
         if name not in ("binary:logistic", "binary:logitraw", "binary:hinge", "multi:softprob", "multi:softmax"):
             raise ValueError(f"{name} is not a classification model; use FerrisBoostRegressor.load_model")
-        self._Booster = booster
+        self._install_booster(booster)
         self._objective_resolved = name
         self.n_classes_ = booster.num_class if booster.num_class > 1 else 2
         self.classes_ = np.arange(self.n_classes_)
-        self.n_features_in_ = booster.n_features
-        self.evals_result_ = {}
-        self.__dict__.pop("_cat_levels_", None)
         return self
 
     @classmethod
@@ -1141,10 +1166,7 @@ class FerrisBoostRanker(_FerrisBoostBase):
                 f"{booster.objective} is not a ranking model; use FerrisBoostRegressor / "
                 "FerrisBoostClassifier.load_model"
             )
-        self._Booster = booster
-        self.n_features_in_ = booster.n_features
-        self.evals_result_ = {}
-        self.__dict__.pop("_cat_levels_", None)
+        self._install_booster(booster)
         return self
 
     @classmethod

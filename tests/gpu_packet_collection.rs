@@ -242,3 +242,83 @@ fn packet_collection_is_exact_across_windows_spills_and_cache_paths() {
         "sampled fast split cache must match its exact host fallback"
     );
 }
+
+#[test]
+fn wide_streamed_packets_reset_layout_between_blocks() {
+    let _guard = GPU_PACKET_TEST_LOCK.lock().unwrap();
+    let rows = 2048;
+    let features = 33;
+    let data: Vec<f32> = (0..rows)
+        .flat_map(|row| {
+            (0..features).map(move |feature| {
+                if feature < 8 {
+                    ((row >> feature) & 1) as f32
+                } else if (row + 13 * feature) % 89 == 0 {
+                    f32::NAN
+                } else {
+                    ((row * (2 * feature + 1)) % rows) as f32
+                }
+            })
+        })
+        .collect();
+    let labels: Vec<f32> = (0..rows)
+        .map(|row| (row as u8).count_ones() as f32 / 8.0)
+        .collect();
+    let source = DenseSource::from_row_major(&data, rows, features, 1000, 8);
+    let mut p = params(Some(3), Some(0), Some(true), 0.75, 0.8);
+    p.max_bin = 1000;
+    p.max_depth = 6;
+    p.hist_streams = Some(1);
+    let mut cfg = TrainConfig::new(p, Objective::SquaredError);
+    let expected = train(&source, &labels, &[], &cfg, &mut [], &Local).unwrap();
+    for resident in [0, 1, source.n_blocks()] {
+        cfg.params.resident_blocks = Some(resident);
+        let gpu = train_gpu(0, &source, &labels, &[], &cfg, &mut [], &Local).unwrap();
+        assert!(bytes(&gpu) == bytes(&expected), "resident={resident}");
+    }
+}
+
+#[test]
+fn packed_parents_preserve_ragged_wide_bins_and_tied_features() {
+    let _guard = GPU_PACKET_TEST_LOCK.lock().unwrap();
+    // Equal pairs exercise tie ordering. The final physical block has a
+    // single narrow column, while other blocks have ragged warp tails.
+    let columns = 17;
+    let data: Vec<f32> = (0..N_ROWS)
+        .flat_map(|row| {
+            (0..columns).map(move |column| {
+                let f = column / 2;
+                if (row + f * 31) % 113 == 0 {
+                    f32::NAN
+                } else if f == 8 {
+                    (row & 1) as f32
+                } else {
+                    // Keep one predictive bit per feature above a ragged
+                    // range of distractor values. Independent bits grow
+                    // balanced siblings well beyond a single packet batch.
+                    let bit = (row >> f) & 1;
+                    (bit * 1024 + row % (317 + f * 14)) as f32
+                }
+            })
+        })
+        .collect();
+    let labels: Vec<f32> = (0..N_ROWS)
+        .map(|row| (row as u8).count_ones() as f32 / 8.0)
+        .collect();
+    let source = DenseSource::from_row_major(&data, N_ROWS, columns, 1000, 8);
+    for fraction in [1.0, 0.73] {
+        let fit = |resident, cache| {
+            let mut p = params(Some(16), Some(resident), Some(cache), 0.8, fraction);
+            p.max_bin = 1000;
+            let cfg = TrainConfig::new(p, Objective::SquaredError);
+            train_gpu(0, &source, &labels, &[], &cfg, &mut [], &Local).unwrap()
+        };
+        let reference = fit(0, false);
+        assert!(max_nonleaf_width(&reference) > 16);
+        let got = fit(source.n_blocks(), true);
+        assert!(
+            bytes(&got) == bytes(&reference),
+            "column fraction {fraction}"
+        );
+    }
+}

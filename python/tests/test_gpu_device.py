@@ -129,7 +129,8 @@ def test_gpu_is_byte_identical_to_cpu_in_exact_mode():
 
 
 @cuda
-def test_csv_deferred_row_count_keeps_full_gpu_planning(tmp_path, capfd):
+@pytest.mark.parametrize("requested, expected", [(None, 1), (1, 1), (2, 2)])
+def test_csv_deferred_row_count_keeps_full_gpu_planning(tmp_path, capfd, requested, expected):
     """显式块宽只固定几何;CSV open 后仍须补完 stream/residency plan。"""
     pa = pytest.importorskip("pyarrow")
     pq = pytest.importorskip("pyarrow.parquet")
@@ -161,6 +162,8 @@ def test_csv_deferred_row_count_keeps_full_gpu_planning(tmp_path, capfd):
         "gpu_memory_budget": 1024 * 1024 * 1024,
         "seed": 7,
     }
+    if requested is not None:
+        params["hist_streams"] = requested
     parquet_model = fb.train(params, parquet, label="target", num_boost_round=3)
     parquet_log = capfd.readouterr().err
     csv_model = fb.train(params, csv, label="target", num_boost_round=3)
@@ -175,7 +178,9 @@ def test_csv_deferred_row_count_keeps_full_gpu_planning(tmp_path, capfd):
         match = re.search(r"GPU_PATH .* hist_streams=(\d+)", log)
         assert match, log
         runtime_streams.append(int(match.group(1)))
-    assert runtime_streams == [2, 2]
+    # Resident blocks already have their own streams. The automatic plan
+    # needs only one staging slot when no column transfers remain.
+    assert runtime_streams == [expected, expected]
 
     parquet_json = tmp_path / "parquet.json"
     csv_json = tmp_path / "csv.json"

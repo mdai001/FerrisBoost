@@ -53,6 +53,7 @@ impl Ord for PendingSplit {
 }
 
 struct Search<'a> {
+    histogram_backend: Option<&'a dyn hist::HistogramBackend>,
     source: &'a dyn BlockSource,
     plans: &'a [BlockPlan],
     gpair: &'a [GradPairFixed],
@@ -235,30 +236,41 @@ impl Search<'_> {
                         record_histogram_timing(&session, started);
                     } else {
                         let block = block.context("CPU histogram requires source payload")?;
-                        crate::with_bins!(block.bins(), |data| {
-                            let all_cols = hist::block_columns(data, block.n_rows, block.n_feats());
-                            let cols: Vec<&[_]> = if let Some(indices) = selected_local {
-                                indices.iter().map(|&i| all_cols[i]).collect()
-                            } else {
-                                all_cols
-                            };
-                            let mut targets: Vec<_> = leaves
-                                .iter()
-                                .zip(&mut histograms)
-                                .enumerate()
-                                .filter(|(i, _)| small_host_child.is_none_or(|small| *i == small))
-                                .map(|(_, (leaf, histogram))| {
-                                    *histogram = Histogram::zeros(width);
-                                    (leaf.rows.host(rows), histogram.bins.as_mut_slice())
-                                })
-                                .collect();
-                            hist::build_nodes_cols(
-                                &cols,
+                        let mut targets: Vec<_> = leaves
+                            .iter()
+                            .zip(&mut histograms)
+                            .enumerate()
+                            .filter(|(i, _)| small_host_child.is_none_or(|small| *i == small))
+                            .map(|(_, (leaf, histogram))| {
+                                *histogram = Histogram::zeros(width);
+                                (leaf.rows.host(rows), histogram.bins.as_mut_slice())
+                            })
+                            .collect();
+                        if let Some(backend) = self.histogram_backend {
+                            backend.build(
+                                block.bins(),
+                                selected_local,
                                 &plan.hist_offsets,
                                 self.gpair,
                                 &mut targets,
-                            );
-                        });
+                            )?;
+                        } else {
+                            crate::with_bins!(block.bins(), |data| {
+                                let all_cols =
+                                    hist::block_columns(data, block.n_rows, block.n_feats());
+                                let cols: Vec<&[_]> = if let Some(indices) = selected_local {
+                                    indices.iter().map(|&i| all_cols[i]).collect()
+                                } else {
+                                    all_cols
+                                };
+                                hist::build_nodes_cols(
+                                    &cols,
+                                    &plan.hist_offsets,
+                                    self.gpair,
+                                    &mut targets,
+                                );
+                            });
+                        }
                     }
                     drop(_timer);
                     if let (Some(small), Some(mut histogram)) = (small_host_child, parent_hist) {
@@ -267,24 +279,24 @@ impl Search<'_> {
                         histograms[1 - small] = histogram;
                     }
                     let _timer = prof::Timer::new(&prof::ENUM);
-                    Ok(histograms
+                    histograms
                         .into_iter()
                         .zip(leaves.iter().zip(&masks))
                         .map(|(histogram, (leaf, mask))| {
-                            let candidate = split::best_split_in_block_typed(
+                            let candidate = score_histogram(
+                                self.histogram_backend,
                                 &histogram,
-                                &plan.hist_feats,
-                                &plan.hist_offsets,
+                                plan,
                                 leaf.sum,
                                 self.quantizer,
                                 self.params,
                                 mask.as_deref(),
-                                monotone_at(self.params, leaf.bounds),
+                                leaf.bounds,
                                 categories,
-                            );
-                            (retain_histograms.then_some(histogram), candidate)
+                            )?;
+                            Ok((retain_histograms.then_some(histogram), candidate))
                         })
-                        .collect::<Vec<_>>())
+                        .collect::<anyhow::Result<Vec<_>>>()
                 };
                 if !plan.compact {
                     if let Some(gpu) = self.gpu {
@@ -397,7 +409,11 @@ impl Search<'_> {
             has_node_masks.then_some(&enabled as &dyn Fn(usize, FeatId) -> bool),
             self.quantizer,
             self.params,
-            retain_histograms,
+            if retain_histograms {
+                crate::backend::cuda::SplitRetention::HostFallback
+            } else {
+                crate::backend::cuda::SplitRetention::Last
+            },
         )?;
         Ok(Some(pending))
     }
@@ -504,6 +520,7 @@ fn histogram_bytes(histograms: &[Option<Histogram>]) -> usize {
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn grow(
+    histogram_backend: Option<&dyn hist::HistogramBackend>,
     source: &dyn BlockSource,
     plans: &[BlockPlan],
     gpair: &[GradPairFixed],
@@ -531,6 +548,7 @@ pub(super) fn grow(
         interaction: root.interaction,
     };
     let mut search = Search {
+        histogram_backend,
         source,
         plans,
         gpair,
@@ -597,11 +615,12 @@ pub(super) fn grow(
                 partition_buffer.resize(span.len, 0);
                 let partitions = {
                     let _phase = crate::diagnostic::Phase::new(b"fb.host.partition\0");
-                    partition_level_host(
+                    partition_training_rows(
+                        histogram_backend,
+                        source,
                         &rows[range.clone()],
                         &mut partition_buffer,
                         &nodes,
-                        PartCols::for_nodes(source, &nodes),
                         comm,
                     )?
                 };

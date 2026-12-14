@@ -15,6 +15,29 @@ import ferrisboost as fb
 FIXTURES = Path(__file__).resolve().parents[2] / "tests" / "fixtures"
 
 
+def test_import_without_python_vulkan_bindings():
+    # Exercise the public wrapper without loading a system driver or probing GPUs.
+    code = """
+import sys
+sys.path.insert(0, sys.argv[1])
+sys.modules["vulkan"] = None
+sys.modules["ferrisboost._vulkan"] = None
+
+import ferrisboost as fb
+
+assert callable(fb._core._vulkan_devices)
+devices = [{"index": 0}]
+fb._core._vulkan_devices = lambda: devices
+assert fb.vulkan_devices() == devices
+"""
+    # -I ignores PYTHONPATH, so pass the package location used by this test process.
+    package_root = Path(fb.__file__).resolve().parent.parent
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", code, str(package_root)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+
+
 def toy(n=300, m=5, seed=0):
     rng = np.random.default_rng(seed)
     x = rng.integers(0, 8, size=(n, m)).astype(np.float32)

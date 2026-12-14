@@ -14,7 +14,7 @@ use rayon::prelude::*;
 
 use crate::bins::{BinCode, BinData, BinSlice, BinWidth};
 use crate::columns::{partition_features_by_width, quantize_value, BinCuts, ColumnBlock};
-use crate::sketch::SketchSet;
+use crate::sketch::{SketchScratch, SketchSet};
 use crate::types::{FeatId, MAX_BIN_LIMIT};
 
 /// A query-id column as u64. Integer columns of any width, and floating point
@@ -368,12 +368,16 @@ pub(crate) fn build_cuts_and_count_deciding(
         } else {
             None
         };
-        let push_column = |col: usize, sketch: &mut crate::sketch::FeatureSketch| match &weights {
-            None => for_each_feature_f32(&batch, col, missing, |value| sketch.push(value, 1.0)),
+        let push_column = |col: usize,
+                           sketch: &mut crate::sketch::FeatureSketch,
+                           scratch: &mut SketchScratch| match &weights {
+            None => for_each_feature_f32(&batch, col, missing, |value| {
+                sketch.push_buffered(value, 1.0, scratch)
+            }),
             Some(w) => {
                 let mut row = 0usize;
                 for_each_feature_f32(&batch, col, missing, |value| {
-                    sketch.push(value, w[row]);
+                    sketch.push_buffered(value, w[row], scratch);
                     row += 1;
                 })
             }
@@ -388,17 +392,21 @@ pub(crate) fn build_cuts_and_count_deciding(
             // Single-thread profiling keeps one wall bucket around conversion
             // and sketch insertion. Direct visitation intentionally removes the
             // materialized f32 buffer that used to separate those operations.
+            let mut scratch = SketchScratch::default();
             for (col, sketch) in sk.per_feat.iter_mut().enumerate() {
                 let _p = crate::source::openprof::sub("convert+sketch");
-                push_column(col, sketch)?;
+                push_column(col, sketch, &mut scratch)?;
             }
         } else {
             // 这里的计时是整个 batch 的 elapsed wall,不是各 worker 用时之和。
             let _p = crate::source::openprof::sub("parallel batch");
             pool.install(|| {
-                sk.per_feat.par_iter_mut().enumerate().try_for_each(
-                    |(col, sketch)| -> anyhow::Result<()> { push_column(col, sketch) },
-                )
+                sk.per_feat
+                    .par_iter_mut()
+                    .enumerate()
+                    .try_for_each_init(SketchScratch::default, |scratch, (col, sketch)| {
+                        push_column(col, sketch, scratch)
+                    })
             })?;
         }
     }
@@ -573,17 +581,27 @@ fn fill_batch<B: BinCode>(
     row_offset: usize,
 ) -> anyhow::Result<()> {
     let batch_rows = batch.num_rows();
-    for (local, &feature) in features.iter().enumerate() {
-        let start = local * n_rows + row_offset;
-        let output = &mut data[start..start + batch_rows];
+    let fill = |(column, &feature): (&mut [B], &FeatId)| -> anyhow::Result<()> {
+        let output = &mut column[row_offset..row_offset + batch_rows];
         let mut index = 0usize;
         for_each_feature_f32(batch, feature as usize, missing, |value| {
             output[index] = quantize_value::<B>(cuts, feature, value);
             index += 1;
         })?;
         debug_assert_eq!(index, batch_rows);
+        Ok(())
+    };
+    if n_rows == 0 {
+        for feature in features {
+            fill((&mut [], feature))?;
+        }
+        return Ok(());
     }
-    Ok(())
+    // A GPU block can contain an entire wide dataset. Share disjoint CPU
+    // columns within the ingest pool without changing the final block layout.
+    data.par_chunks_exact_mut(n_rows)
+        .zip(features.par_iter())
+        .try_for_each(fill)
 }
 
 /// Quantize into final column-major blocks when the first scan already

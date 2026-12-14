@@ -437,7 +437,7 @@ mod rank_ctx;
 pub use rank_ctx::RankDeviceInputs;
 #[path = "split_ctx.rs"]
 mod split_ctx;
-pub(crate) use split_ctx::{GpuSplitGroup, GpuSplitLevel, GpuSplitResult};
+pub(crate) use split_ctx::{GpuSplitGroup, GpuSplitLevel, GpuSplitResult, SplitRetention};
 
 struct GpuHistBuffers {
     split_cache: Option<split_ctx::ResidentSplitBuffers>,
@@ -669,6 +669,7 @@ pub struct GpuTrainCtx {
     hist_slot_pool: HistSlotPool,
     hist_stream_count: usize,
     resident_block_count: usize,
+    split_parent_capacity: usize,
     /// 物理列块总数,用来在路径回显里区分 pure streaming / hybrid / full resident。
     n_blocks: usize,
     /// 规划器实际使用的显存预算(字节),仅用于回显。
@@ -733,6 +734,29 @@ impl GpuTrainCtx {
         partition_threads: u32,
         config: SharedHistogramConfig,
         timing: bool,
+    ) -> Result<Self> {
+        Self::new_for_training(
+            device_ordinal,
+            n_rows,
+            shape,
+            n_blocks,
+            partition_threads,
+            config,
+            timing,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_for_training(
+        device_ordinal: usize,
+        n_rows: usize,
+        shape: crate::gpu_mem_plan::GpuBlockShape,
+        n_blocks: usize,
+        partition_threads: u32,
+        config: SharedHistogramConfig,
+        timing: bool,
+        depthwise: Option<crate::gpu_mem_plan::work::Depthwise>,
     ) -> Result<Self> {
         let max_block_feats = shape.max_block_feats;
         let max_hist_bins = shape.max_hist_bins;
@@ -826,8 +850,46 @@ impl GpuTrainCtx {
         if hist_nodes_per_batch > MAX_HIST_NODES_PER_BATCH {
             bail!("hist_nodes_per_batch must be at most {MAX_HIST_NODES_PER_BATCH}, got {hist_nodes_per_batch}");
         }
+        // The user cap is an upper bound. A depthwise tree can never
+        // score more than 2^(depth-1) nodes at once. Preserve the minimum
+        // of two for callers that enabled paired-child split caching.
+        let hist_nodes_per_batch = depthwise.map_or(hist_nodes_per_batch, |plan| {
+            hist_nodes_per_batch.min((1usize << plan.depth.saturating_sub(1)).max(2))
+        });
         let split_cache_enabled =
             config.gpu_split_cache && hist_nodes_per_batch >= 2 && !bucket_profile;
+        // All retained levels must fit one batch. The final level may be
+        // chunked because it never publishes parents for another level.
+        let rotate_work = split_cache_enabled
+            && depthwise.is_some_and(|plan| {
+                (1usize << plan.depth.saturating_sub(2)) <= hist_nodes_per_batch
+            });
+        let max_hist_bins = if bucket_profile {
+            max_hist_bins
+        } else {
+            depthwise.map_or(max_hist_bins, |plan| plan.bins)
+        };
+        // Keep the streaming lease ABI unchanged. Only fully resident numeric
+        // depthwise trees have invariant column identities and disjoint levels.
+        let packed = depthwise.and_then(|plan| {
+            if !split_cache_enabled
+                || rotate_work
+                || !shape.has_wide()
+                || config.has_categorical
+                || config.node_feature_masks
+                || config.resident_blocks.unwrap_or(0) < n_blocks
+            {
+                return None;
+            }
+            crate::gpu_mem_plan::work::PackedParents::plan(
+                plan.contributing_rows,
+                plan.cols,
+                max_hist_bins,
+                plan.depth,
+                hist_nodes_per_batch,
+                n_rows,
+            )
+        });
         let split_features_fn = if split_cache_enabled {
             // Mask availability is fixed for this context. Select once so the
             // per-batch launch path and ordinary context layout stay unchanged.
@@ -963,7 +1025,11 @@ impl GpuTrainCtx {
                 count: load("partition_count_u16")?,
                 count_batched: load("partition_count_batched_u16")?,
                 split: if split_cache_enabled {
-                    Some(load("split_cached_features_wide")?)
+                    Some(load(if packed.is_some() {
+                        "split_cached_features_wide_packed"
+                    } else {
+                        "split_cached_features_wide"
+                    })?)
                 } else {
                     None
                 },
@@ -1098,19 +1164,6 @@ impl GpuTrainCtx {
         // Slots are byte buffers sized by the widest block in bytes.
         let bins_len = shape.max_block_row_bytes * n_rows;
         let hist_words = max_hist_bins * 2;
-        let offsets_len = max_block_feats + 1;
-        // [blk_ptr(batch+1) | node_off(batch) | node_len(batch)]
-        //
-
-        // `hist_nodes_per_batch == 1` 也要按批分配 —— 否则批里那一个节点
-        // 要写 4 个 u32 到一个长度为 1 的 buffer 上,cudarc 直接 panic。
-        let batch_capable = hist_fused_fn.is_some();
-        let batch_idx_len = if batch_capable {
-            hist_nodes_per_batch.max(1) * 3 + 1
-        } else {
-            1
-        };
-
         // 默认双流；同一 binary 可用 1 做严格 A/B。只开放 1/2，避免把
         // 实验开关误当成任意并发度配置，显存也因此始终可精确预算。
         // A deliberately simple cache fast path: retain the first N logical
@@ -1203,6 +1256,40 @@ impl GpuTrainCtx {
         if !matches!(hist_stream_count, 1 | 2) {
             bail!("hist_streams must be 1 or 2, got {hist_stream_count}");
         }
+        let hist_nodes_per_batch = packed
+            .and_then(|plan| {
+                if config.hist_nodes_per_batch.is_some()
+                    || std::env::var_os("FB_HIST_NODES_PER_BATCH").is_some()
+                {
+                    return None;
+                }
+                plan.batch(
+                    max_hist_bins,
+                    max_block_feats,
+                    n_blocks,
+                    hist_stream_count,
+                    hist_nodes_per_batch,
+                    MAX_HIST_NODES_PER_BATCH,
+                )
+            })
+            .unwrap_or(hist_nodes_per_batch);
+        let generation_bytes = (hist_words * hist_nodes_per_batch).max(1) * 8;
+        let cache_hist_bytes = packed.map_or_else(
+            || generation_bytes + if rotate_work { 8 } else { generation_bytes },
+            |p| p.words * 8 * 2,
+        );
+        let offsets_len = max_block_feats + 1;
+        // [blk_ptr(batch+1) | node_off(batch) | node_len(batch)]
+        //
+
+        // `hist_nodes_per_batch == 1` 也要按批分配 —— 否则批里那一个节点
+        // 要写 4 个 u32 到一个长度为 1 的 buffer 上,cudarc 直接 panic。
+        let batch_capable = hist_fused_fn.is_some();
+        let batch_idx_len = if batch_capable {
+            hist_nodes_per_batch.max(1) * 3 + 1
+        } else {
+            1
+        };
         // 必须在任何共享 CudaSlice 分配之前进入 multi-stream mode。
         // cudarc 只会在分配当下为 slice 创建 read/write events；顺序反了，
         // gpair/rows 就没有跨 stream 依赖，测试可能偶然通过但真实训练会竞态。
@@ -1316,6 +1403,15 @@ impl GpuTrainCtx {
         };
 
         let pinned_col_staging = use_pinned;
+        // Reused slots cannot keep a parent across physical blocks. They
+        // can still score on device when the children have device row spans.
+        let stream_scores = split_cache_enabled
+            && depthwise.is_some()
+            && shape.has_wide()
+            && !split_cat_enabled
+            && !config.node_feature_masks
+            && resident_block_count < n_blocks;
+        let score_slots = if stream_scores { hist_stream_count } else { 0 };
         let mut hist_slots = Vec::with_capacity(hist_stream_count);
         for (slot, hist_stream) in hist_streams.into_iter().enumerate() {
             let bins = hist_stream
@@ -1353,7 +1449,21 @@ impl GpuTrainCtx {
                 .new_event(Some(sys::CUevent_flags::CU_EVENT_DEFAULT))
                 .with_context(|| format!("create histogram slot {slot} end event"))?;
             hist_slots.push(Mutex::new(GpuHistBuffers {
-                split_cache: None,
+                split_cache: if stream_scores {
+                    Some(split_ctx::ResidentSplitBuffers::new(
+                        &hist_stream,
+                        0,
+                        max_block_feats,
+                        hist_nodes_per_batch,
+                        false,
+                        None,
+                        false,
+                        false,
+                        &shape,
+                    )?)
+                } else {
+                    None
+                },
                 stream: hist_stream,
                 bins,
                 offsets,
@@ -1422,6 +1532,8 @@ impl GpuTrainCtx {
                         max_hist_bins,
                         max_block_feats,
                         hist_nodes_per_batch,
+                        rotate_work,
+                        packed,
                         split_cat_enabled,
                         config.node_feature_masks,
                         &shape,
@@ -1581,8 +1693,10 @@ impl GpuTrainCtx {
                 * hist_nodes_per_batch
                 * (hist_stream_count + resident_block_count),
             split_cache_bytes: if split_cache_enabled {
-                resident_block_count
-                    * ((max_hist_bins * 2 * hist_nodes_per_batch).max(1) * 8 * 2
+                score_slots * crate::gpu_mem_plan::streaming_score_bytes(
+                    max_block_feats as u64, hist_nodes_per_batch as u64,
+                ) as usize + resident_block_count
+                    * (cache_hist_bytes
                         + (max_block_feats * hist_nodes_per_batch * 64).max(1)
                         // feats + enabled + monotone(各 4 B)
                         + max_block_feats.max(1) * 12
@@ -1639,7 +1753,7 @@ impl GpuTrainCtx {
             block_bins_bytes: pinned_col_slots * bins_len.max(1),
             gpair_bytes: usize::from(use_pinned) * n_rows * 2 * 8,
             split_packets_bytes: if split_cache_enabled {
-                resident_block_count
+                (resident_block_count + score_slots)
                     * (hist_nodes_per_batch
                         * (crate::gpu_mem_plan::SPLIT_PACKET_BYTES
                             + if split_cat_enabled {
@@ -1707,6 +1821,7 @@ impl GpuTrainCtx {
             config,
             max_bins_per_tile,
             hist_nodes_per_batch,
+            split_parent_capacity: packed.map_or(hist_nodes_per_batch, |p| p.nodes),
             n_rows,
             partition_threads,
             timing,
@@ -1859,8 +1974,10 @@ impl GpuTrainCtx {
             + &format!(" categorical_split={}",
                 if self.split_features_cat_fn.is_some() { "device_cache" } else { "none" })
             + &format!(" split={} split_cache_capacity={} split_cache_bytes={}",
-                if self.budget.split_cache_bytes > 0 { "gpu_resident_cache" } else { "cpu" },
-                if self.budget.split_cache_bytes > 0 { self.hist_nodes_per_batch } else { 0 },
+                if self.budget.split_cache_bytes == 0 { "cpu" }
+                else if self.resident_block_count == 0 { "gpu_streaming" }
+                else { "gpu_resident_cache" },
+                if self.budget.split_cache_bytes > 0 { self.split_parent_capacity } else { 0 },
                 self.budget.split_cache_bytes)
             + &if self.shape.has_wide() {
                 // Only echoed when a block stores 16-bit cells, so 8-bit runs
@@ -2363,11 +2480,7 @@ impl GpuTrainCtx {
             .as_ref()
             .context("device quantization is not enabled")?;
 
-        // `GradPair` 是 #[repr(C)] 的两个 f32,所以整个 slice 本来就是交错的
-        // [grad, hess, ...] —— 和 GradPairFixed::flatten 同一个道理,
-        // host 侧不需要再打包一遍。
-        let flat: &[f32] =
-            unsafe { std::slice::from_raw_parts(gpair.as_ptr().cast::<f32>(), gpair.len() * 2) };
+        let flat = crate::types::GradPair::flatten(gpair);
         let mut buf = self.lock()?;
         self.sync_if_timing()?;
         let started = std::time::Instant::now();
@@ -3703,7 +3816,7 @@ impl GpuTrainCtx {
                 slot.bins.len()
             );
         }
-        if n_hist * 2 > slot.hist_out.len() {
+        if n_hist > slot.hist_out.len() / 2 / self.hist_nodes_per_batch {
             bail!("histogram width {n_hist} exceeds the preallocated limit");
         }
         anyhow::ensure!(
@@ -3828,6 +3941,26 @@ impl GpuTrainCtx {
             0.0
         };
 
+        if self.timing {
+            use crate::train::prof::{
+                GPU_COLUMN_HIT_BYTES, GPU_COLUMN_UPLOAD_BYTES, GPU_REQUESTED_BYTES,
+                GPU_REQUEST_HIT_BYTES,
+            };
+            use std::sync::atomic::Ordering::Relaxed;
+            // Charge sampled histogram inputs separately from physical bytes.
+            // A cold full block can upload more columns than this tree used.
+            let requested = (hist_n_feats * block_n_rows * width.bytes()) as u64;
+            GPU_REQUESTED_BYTES.fetch_add(requested, Relaxed);
+            if cache_hit {
+                GPU_REQUEST_HIT_BYTES.fetch_add(requested, Relaxed);
+            }
+            let counter = if cache_hit {
+                &GPU_COLUMN_HIT_BYTES
+            } else {
+                &GPU_COLUMN_UPLOAD_BYTES
+            };
+            counter.fetch_add(payload_bytes as u64, Relaxed);
+        }
         let timing = GpuSegmentTiming {
             block_h2d_ms,
             block_h2d_calls: u64::from(!cache_hit)

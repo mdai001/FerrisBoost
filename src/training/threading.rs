@@ -20,6 +20,24 @@ pub(crate) fn effective_threads(nthread: usize) -> usize {
     resolve(nthread, cached_physical_cores(), fallback_parallelism())
 }
 
+/// Partition independent predictions by traversal work. Align a range to
+/// whole row blocks and avoid a parallel launch for a single useful job.
+#[cfg(any(feature = "python", test))]
+pub(crate) fn prediction_grain(
+    rows: usize,
+    workers: usize,
+    work_per_row: usize,
+    minimum_work: usize,
+    block: usize,
+) -> Option<usize> {
+    let blocks = rows.div_ceil(block);
+    let jobs = blocks.min(rows.saturating_mul(work_per_row) / minimum_work);
+    if workers <= 1 || jobs <= 1 {
+        return None;
+    }
+    Some(blocks.div_ceil(jobs) * block)
+}
+
 /// Machine topology does not change while the process runs, so the sysfs /
 /// procfs scan (one directory listing plus a file read per logical CPU) runs
 /// once. It used to run on every `effective_threads` call, which a single
@@ -259,6 +277,19 @@ pub(crate) fn prediction_pool(nthread: usize) -> anyhow::Result<std::sync::Arc<r
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prediction_units_follow_cost_and_alignment() {
+        let grain = |rows, workers, work, block| prediction_grain(rows, workers, work, 1024, block);
+        assert_eq!(grain(0, 8, 1, 64), None);
+        assert_eq!(grain(10000, 1, 1024, 64), None);
+        assert_eq!(grain(2047, 4, 1, 1), None);
+        assert_eq!(grain(2048, 4, 1, 1), Some(1024));
+        assert_eq!(grain(8192, 4, 1, 64), Some(1024));
+        assert_eq!(grain(8192, 4, 128, 64), Some(64));
+        assert_eq!(grain(65, 2, 128, 64), Some(64));
+        assert_eq!(grain(100, 2, usize::MAX, 1), Some(1));
+    }
 
     #[test]
     fn explicit_thread_count_is_never_overridden() {

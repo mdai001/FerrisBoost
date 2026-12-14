@@ -34,8 +34,16 @@ const QUANTILE_MIN_SURROGATE_RATIO: f32 = 3.0e-4;
 /// XGBoost 的 sigmoid(f32)。训练梯度、预测变换共用同一个表达式,
 /// 保证两边逐位一致。
 #[inline]
-fn sigmoid(m: f32) -> f32 {
+pub(crate) fn sigmoid(m: f32) -> f32 {
     1.0 / (1.0 + (-m).exp())
+}
+
+#[inline]
+pub(crate) fn logistic_pair(s: f32, label: f32) -> GradPair {
+    GradPair {
+        grad: s - label,
+        hess: (s * (1.0 - s)).max(1e-16),
+    }
 }
 
 /// `sum(y/n)` 或 `sum(y/Σw·w)`,f64 串行累加 —— XGBoost
@@ -517,11 +525,7 @@ impl Objective {
                 hess: 1.0,
             },
             Objective::Logistic | Objective::LogisticRegression | Objective::LogisticRaw => {
-                let s = sigmoid(pred);
-                GradPair {
-                    grad: s - label,
-                    hess: (s * (1.0 - s)).max(1e-16),
-                }
+                logistic_pair(sigmoid(pred), label)
             }
             Objective::SquaredLogError => {
                 let p = pred.max(-1.0 + 1e-6);

@@ -641,9 +641,12 @@ def test_csv_without_cols_per_block_plans_like_the_equivalent_parquet(tmp_path, 
     _, probe = _gpu(capfd, p, path, kw, resident_blocks=0)
     total = probe["total"]
     assert total >= 2, probe["log"][-2000:]
+    # Price the minimum staging layout at each residency boundary.
+    # Forcing zero residents can otherwise buy a second transfer slot,
+    # enough memory to retain a block when residency is automatic.
     estimate = {}
     for resident in (total, 1, 0):
-        _, info = _gpu(capfd, p, path, kw, resident_blocks=resident)
+        _, info = _gpu(capfd, p, path, kw, resident_blocks=resident, hist_streams=1)
         estimate[resident] = float(re.search(r"estimated_peak:\s+([\d.]+) MB",
                                              info["log"]).group(1))
     reserve = 512.0  # the planner's minimum safety reserve, below 3.4 GB budgets
@@ -799,14 +802,15 @@ def test_large_auto_plans_match_and_stay_within_the_planner_estimate(
     base = _used_pool_mb()
     seen = {}
     labels = set()
-    for budget in (None, 760, 710, 690):
-        gpu = {"gpu_math": math, **({"gpu_memory_budget": budget * MB} if budget else {})}
+
+    def check_budget(budget, *, optional=False):
+        gpu = {"gpu_math": math, **({"gpu_memory_budget": int(budget * MB)} if budget else {})}
         try:
             with _PeakPoolAllocation() as peak:
                 model, info = _gpu(capfd, p, path, kw, **gpu)
         except (ValueError, RuntimeError) as e:
-            assert "does not fit" in str(e) and budget is not None
-            continue
+            assert optional and "does not fit" in str(e)
+            return None
         labels.add(info["residency"])
         est = float(re.search(r"estimated_peak:\s+([\d.]+) MB", info["log"]).group(1))
         assert peak.peak - base <= est + 1, (budget, peak.peak - base, est)
@@ -814,6 +818,23 @@ def test_large_auto_plans_match_and_stay_within_the_planner_estimate(
         if ref is not None:
             assert out == ref, f"budget {budget}: {info['residency']} differs from the CPU model"
         seen[budget] = out
+        return info
+
+    automatic = check_budget(None)
+    for budget in (760, 710, 690):
+        check_budget(budget, optional=True)
+    if "pure_streaming" not in labels:
+        # The fixed budgets can all retain blocks after a planner improvement.
+        # Price a single column from the initial one-stream plan. Leave width,
+        # stream count and residency automatic in the boundary run as well.
+        assert automatic["streams"] == 1
+        log = automatic["log"]
+        floor = _plan_mb(log, "fixed_bytes") + _plan_mb(log, "per_col_bytes")
+        # At this scale the reserve is 512 MiB. The two logged terms round
+        # to 0.1 and 0.01 MiB, so allow 0.1 MiB for combined rounding.
+        boundary = 512 + floor + 0.1
+        assert boundary * 0.15 < 512
+        check_budget(boundary)
     assert {"full_resident", "pure_streaming"} <= labels, labels
     assert len(set(seen.values())) == 1
 

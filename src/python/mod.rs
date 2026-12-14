@@ -27,6 +27,9 @@ use crate::train::{train_weighted_with_grow_policy, BlockSource, EvalSet, TrainC
 mod explain;
 mod feature_weights;
 mod margin;
+use crate::backend::vulkan as vulkan_hist;
+mod discovery;
+mod vulkan_predict;
 
 fn on_off(flag: bool) -> &'static str {
     if flag {
@@ -211,6 +214,7 @@ fn resolve_blocking(
     // row index、prediction、列块 buffer),传错这个数解出来的块宽在
     // 真实数据上根本放不下。`None` = 拿不到(例如 CSV 不读完不知道行数)。
     n_rows: Option<u64>,
+    dictionary_input: bool,
 ) -> PyResult<BlockingPlan> {
     match cfg.device {
         #[cfg(feature = "cuda")]
@@ -253,7 +257,7 @@ fn resolve_blocking(
                     "GPU planning for fast ranking needs the query groups, but none were resolved before planning",
                 ));
             }
-            let p = resolve_gpu_streaming_plan(
+            let mut p = resolve_gpu_streaming_plan(
                 cfg.requested_cols_per_block,
                 cfg.params.hist_streams,
                 cfg.params.resident_blocks,
@@ -265,6 +269,28 @@ fn resolve_blocking(
                 |streams| gpu_plan_model(cfg, rows, streams, None),
             )
             .map_err(to_py_err)?;
+            if cfg.requested_cols_per_block.is_none()
+                && cfg.params.hist_streams.is_none()
+                && cfg.params.resident_blocks.is_none()
+                && cfg.params.gpu_split_cache
+                && cfg.grow_policy == crate::types::GrowPolicy::Depthwise
+                && !cfg.categorical.iter().any(|&cat| cat)
+            {
+                use cudarc::driver::sys::CUdevice_attribute::*;
+                if let (Ok(sms), Ok(threads)) = (
+                    ctx.attribute(CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT),
+                    ctx.attribute(CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR),
+                ) {
+                    let model = gpu_plan_model(cfg, rows, p.resolved_hist_streams, None);
+                    p.fit_score_wave(
+                        &model,
+                        n_features as u64,
+                        if cfg.params.max_bin > 255 { 2 } else { 1 },
+                        cfg.params.colsample_bytree,
+                        sms.max(0) as u64 * threads.max(0) as u64,
+                    );
+                }
+            }
             if !cfg.quiet {
                 eprintln!("{}", p.report());
             }
@@ -303,6 +329,86 @@ fn resolve_blocking(
         Some(_) => Err(PyValueError::new_err(
             "this build has no CUDA support: rebuild with --features cuda, or use device=\"cpu\"",
         )),
+        None if cfg.vulkan.is_some()
+            && cfg.requested_cols_per_block.is_none()
+            && cfg.params.max_bin <= 255
+            && (1..=8).contains(&cfg.params.max_depth)
+            && n_rows.is_some() =>
+        {
+            let devices = vulkan_hist::gpu::select(cfg.vulkan.as_deref().unwrap())
+                .map_err(|e| PyValueError::new_err(e.to_string()))?;
+            let range = devices.iter().map(|d| d.max_range).min().unwrap_or(0);
+            let budget = cfg
+                .params
+                .gpu_memory_budget
+                .unwrap_or_else(|| devices.iter().map(|d| d.budget).min().unwrap_or(0));
+            let mut plan = BlockingPlan::resolve(
+                None,
+                n_features,
+                cfg.params.nthread,
+                cfg.params.max_bin as usize,
+            );
+            let width = vulkan_hist::narrow_block_width(
+                n_rows.unwrap(),
+                n_features,
+                cfg.params.max_bin as usize,
+                cfg.params.max_depth,
+                plan.effective,
+                range,
+                budget,
+            );
+            plan.effective = width;
+            plan.n_blocks = n_features.max(1).div_ceil(width);
+            Ok(plan)
+        }
+        None if cfg.vulkan.is_some()
+            && cfg.requested_cols_per_block.is_none()
+            && cfg.params.max_bin > 255
+            && (2..=10).contains(&cfg.params.max_depth)
+            && n_rows.is_some() =>
+        {
+            // Batch several GPU tiles per physical column block so they can
+            // share a submission. Bound staging plus one histogram for the
+            // block fallback. Width is measured in bytes per row. Two bytes
+            // buy one wide column or two narrow columns (<=256 bins each).
+            let budget = cfg.params.gpu_memory_budget.unwrap_or(usize::MAX);
+            let limit = (budget / 4).min(96 << 20) as u64;
+            let rows = n_rows.unwrap_or(1).max(1);
+            let bins = (u64::from(cfg.params.max_bin) + 1).max(2 * 256);
+            let column = rows.saturating_mul(2).saturating_add(bins * 16);
+            let features = (limit / column).min(n_features as u64).max(1);
+            let width = if rows > limit { 1 } else { 2 * features };
+            let mut width = width as usize;
+            // Keep the bounded streaming plan when it already spans the
+            // matrix, or when this depth cannot run resident levels.
+            // Category codes can exceed max_bin. The basic path handles
+            // them with its original bounded block shape.
+            if width.div_ceil(2) < n_features
+                && cfg.params.max_depth <= 8
+                && !dictionary_input
+                && !cfg.categorical.iter().any(|&cat| cat)
+            {
+                let devices = vulkan_hist::gpu::select(cfg.vulkan.as_deref().unwrap())
+                    .map_err(|e| PyValueError::new_err(e.to_string()))?;
+                if let [device] = devices.as_slice() {
+                    width = vulkan_hist::wide_block_width(
+                        rows,
+                        n_features,
+                        cfg.params.max_bin as usize,
+                        cfg.params.max_depth,
+                        width,
+                        device.max_range,
+                        budget.min(device.budget),
+                    );
+                }
+            }
+            Ok(BlockingPlan::resolve(
+                Some(width),
+                n_features,
+                cfg.params.nthread,
+                cfg.params.max_bin as usize,
+            ))
+        }
         None => Ok(BlockingPlan::resolve(
             cfg.requested_cols_per_block,
             n_features,
@@ -395,6 +501,22 @@ fn gpu_plan_model(
     // Planning can precede schema/name resolution; price the unresolved request too.
     let node_masks =
         cfg.params.needs_node_feature_masks() || !cfg.interaction_constraints.is_empty();
+    // Wide numeric blocks can reuse packet scratch on each streaming
+    // slot. Price it before resolving residency against the opened source.
+    let mut model = model;
+    if let Some((shape, _)) = shape {
+        if shape.has_wide()
+            && cfg.grow_policy == crate::types::GrowPolicy::Depthwise
+            && cap >= 2
+            && !node_masks
+        {
+            let scratch =
+                crate::gpu_mem_plan::streaming_score_bytes(shape.max_block_feats as u64, cap);
+            model.fixed_bytes = model
+                .fixed_bytes
+                .saturating_add(scratch.saturating_mul(streams));
+        }
+    }
     if symmetric {
         return match shape {
             None => model.with_resident_split_cache(max_bin, cap),
@@ -1087,65 +1209,55 @@ fn resolved_predict_workers(
         .max(1)
 }
 
-/// Score independent row indices into deterministic, disjoint output chunks.
-/// Every row still traverses trees serially and in model order, so scheduling
-/// cannot change floating-point accumulation order.
+/// Minimum productive work bounds the number of row ranges. Rayon splits
+/// these ranges as workers become available. Keep whole inference blocks
+/// together so work stealing never interrupts a block's tree reuse.
+fn blocked_rows_per_chunk(n_rows: usize, workers: usize, work_per_row: usize) -> Option<usize> {
+    crate::threading::prediction_grain(
+        n_rows,
+        workers,
+        work_per_row,
+        AUTO_PREDICT_MIN_WORK,
+        crate::inference::CPU_PREDICTION_BLOCK_ROWS,
+    )
+}
+
+/// Non-contiguous arrays need a gather per row. Share its scratch across
+/// the rows in a Rayon job without materializing the entire matrix.
 fn score_rows<F>(
     n_rows: usize,
     workers: usize,
+    work_per_row: usize,
     pool: &mut Option<std::sync::Arc<rayon::ThreadPool>>,
     score_row: F,
 ) -> anyhow::Result<Vec<f32>>
 where
-    F: Fn(usize) -> f32 + Sync,
+    F: Fn(usize, &mut Vec<f32>) -> f32 + Sync,
 {
     let mut out = vec![0.0f32; n_rows];
-    if n_rows == 0 {
-        return Ok(out);
-    }
-    if workers <= 1 {
+    let Some(grain) =
+        crate::threading::prediction_grain(n_rows, workers, work_per_row, AUTO_PREDICT_MIN_WORK, 1)
+    else {
+        let mut scratch = Vec::new();
         for (row, value) in out.iter_mut().enumerate() {
-            *value = score_row(row);
+            *value = score_row(row, &mut scratch);
         }
         return Ok(out);
-    }
+    };
     if pool.is_none() {
         *pool = Some(crate::threading::prediction_pool(workers)?);
     }
-    let chunks = workers.saturating_mul(4).max(1);
-    let rows_per_chunk = n_rows.div_ceil(chunks).max(1);
     pool.as_ref()
         .expect("prediction pool just initialized")
         .install(|| {
-            out.par_chunks_mut(rows_per_chunk)
+            out.par_iter_mut()
                 .enumerate()
-                .for_each(|(chunk, values)| {
-                    let first = chunk * rows_per_chunk;
-                    for (offset, value) in values.iter_mut().enumerate() {
-                        *value = score_row(first + offset);
-                    }
+                .with_min_len(grain)
+                .for_each_init(Vec::new, |scratch, (row, value)| {
+                    *value = score_row(row, scratch);
                 });
         });
     Ok(out)
-}
-
-/// Rows per parallel task of the blocked CPU scorers, or `None` to score on
-/// the calling thread. Tasks cover whole `CPU_PREDICTION_BLOCK_ROWS` row
-/// blocks (a smaller task loses the per-block tree reuse) and at least
-/// `AUTO_PREDICT_MIN_WORK` traversal steps each, the same crossover the
-/// automatic worker count uses. A small batch therefore occupies fewer
-/// workers than requested, or runs serially (waking pool threads costs more
-/// than scoring it); the pool keeps the requested size. Every row is still
-/// scored on its own, in tree order, so the split cannot change a result.
-fn blocked_rows_per_chunk(n_rows: usize, workers: usize, work_per_row: usize) -> Option<usize> {
-    const BLOCK: usize = crate::inference::CPU_PREDICTION_BLOCK_ROWS;
-    let blocks = n_rows.div_ceil(BLOCK);
-    let by_work = n_rows.saturating_mul(work_per_row) / AUTO_PREDICT_MIN_WORK;
-    let chunks = workers.saturating_mul(4).min(blocks).min(by_work);
-    if workers <= 1 || chunks <= 1 {
-        return None;
-    }
-    Some(n_rows.div_ceil(chunks).div_ceil(BLOCK) * BLOCK)
 }
 
 /// Cache-friendly fast path for C-contiguous NumPy input. Parallelism still
@@ -1402,6 +1514,7 @@ fn predict_files_to_parquet(
     predict_threads: usize,
     missing: f32,
     init: Option<&[f32]>,
+    backend: vulkan_predict::Device<'_>,
 ) -> PyResult<usize> {
     model
         .require_prediction_link(output_margin)
@@ -1428,32 +1541,29 @@ fn predict_files_to_parquet(
         .map_err(|e| PyValueError::new_err(format!("{e}")))?;
     model.check_file_schema(&resolved, header)?;
 
-    let names = model.inner.feature_names.clone();
-    let canonical_n_features = model.inner.n_features;
     let upto = n_trees.unwrap_or(model.inner.trees.len());
-    // Multi-output models (multiclass, several quantiles): the file is read once, every
-    // batch is scored for all outputs and written before the next one is read.
     let k_out = model.inner.num_outputs();
-    let multi: Option<Arc<crate::inference::CompactInferenceModel>> = if k_out > 1 {
-        Some(model.inference_model().map_err(to_py_err)?)
-    } else {
-        None
+    let inference = model.inference_model().map_err(to_py_err)?;
+    let n_features = inference.canonical_features().len();
+    let (cuda, mut vulkan) = match backend {
+        vulkan_predict::Device::Cuda(cuda) => {
+            ensure_gpu_prediction_available(cuda.enabled())?;
+            (cuda, None)
+        }
+        vulkan_predict::Device::Vulkan(selector) => (
+            CudaPrediction::Legacy(false),
+            Some(vulkan_predict::Session::open(
+                py,
+                selector,
+                inference.model(),
+                upto,
+            )?),
+        ),
     };
-    let single = if multi.is_none() {
-        Some(model.inference_model().map_err(to_py_err)?)
-    } else {
-        None
-    };
-    let projected_features: Vec<usize> = match (&single, &multi) {
-        (Some(inference), _) => inference.canonical_features().to_vec(),
-        (None, Some(inference)) => inference.canonical_features().to_vec(),
-        (None, None) => unreachable!("either a single or a multi-output predictor"),
-    };
-    let n_features = projected_features.len();
     // `multi:softmax` writes one class-index column; every other multi-output result
     // (probabilities, margins, quantiles) writes `{column}_{k}`.
     let label_column = !output_margin && model.returns_class_indices();
-    let column_names: Vec<String> = if multi.is_none() || label_column {
+    let column_names: Vec<String> = if k_out == 1 || label_column {
         vec![prediction_column.to_string()]
     } else {
         (0..k_out)
@@ -1479,7 +1589,6 @@ fn predict_files_to_parquet(
         n_features,
         n_features.max(1),
     );
-    let work_per_row = model.prediction_work_per_row(upto);
     let (ingest_workers, predict_worker_cap, oversubscribed) = prediction_output_pipeline_workers(
         model.ingest_threads,
         predict_threads,
@@ -1552,69 +1661,26 @@ fn predict_files_to_parquet(
         ingest_workers,
         rows_total,
     );
-    let mut predict_pool = None;
-    let mut row_offset = 0usize;
     let input_result = py.detach(|| {
-        let predictor = match &single {
-            Some(inference) => Some(inference.cpu_predictor()?),
-            None => None,
-        };
-        crate::source::predict_input::for_each_projected_contiguous_batch(
+        model.score_file_batches(
             &resolved,
-            &names,
-            canonical_n_features,
-            &projected_features,
+            &inference,
+            upto,
             header,
             ingest_workers,
             missing,
-            &model.inner.feature_types,
-            model.inner.categories.as_deref(),
-            |data, n_rows| {
-                let workers = resolved_predict_workers(
-                    predict_threads,
-                    predict_worker_cap,
-                    n_rows,
-                    work_per_row,
-                );
-                // This batch's slice of the per-row start (row-major `n_rows x k_out`;
-                // one value per row for single-output models).
-                let batch_init = match init {
-                    Some(m) => {
-                        let (lo, hi) = (row_offset * k_out, (row_offset + n_rows) * k_out);
-                        anyhow::ensure!(hi <= m.len(), "base_margin has fewer rows than the data");
-                        Some(&m[lo..hi])
-                    }
-                    None => None,
-                };
-                row_offset += n_rows;
-                let columns: Vec<Vec<f32>> = match (&single, &multi, &predictor) {
-                    (Some(_), _, Some(predictor)) => {
-                        let mut batch = score_contiguous_rows_from(
-                            predictor,
-                            data,
-                            n_rows,
-                            n_features,
-                            upto,
-                            workers,
-                            &mut predict_pool,
-                            batch_init,
-                        )?;
-                        model.transform_margins(&mut batch, output_margin)?;
-                        vec![batch]
-                    }
-                    (_, Some(inference), _) => {
-                        let mut margins = score_multi_output_batch(
-                            model, inference, upto, data, n_rows, false, workers, batch_init,
-                        )?;
-                        if let Some(labels) =
-                            model.transform_margins(&mut margins, output_margin)?
-                        {
-                            vec![labels]
-                        } else {
-                            deinterleave_columns(&margins, k_out)
-                        }
-                    }
-                    _ => unreachable!("either a single or a multi-output predictor"),
+            init,
+            output_margin,
+            predict_threads,
+            predict_worker_cap,
+            cuda,
+            None,
+            vulkan.as_ref(),
+            |values| {
+                let columns = if column_names.len() == 1 {
+                    vec![values]
+                } else {
+                    deinterleave_columns(&values, k_out)
                 };
                 sender
                     .send(PredictionParquetMessage::Batch(columns))
@@ -1623,6 +1689,13 @@ fn predict_files_to_parquet(
                     })
             },
         )
+    });
+    // Finish the device session before allowing the writer to commit its output.
+    let input_result = input_result.and_then(|rows| {
+        if let Some(session) = vulkan.as_mut() {
+            session.close(py)?;
+        }
+        Ok(rows)
     });
 
     if let Err(input_error) = input_result {
@@ -1721,18 +1794,18 @@ fn score_multi_output_batch(
     upto: usize,
     data: &[f32],
     n_rows: usize,
-    gpu_batch: bool,
+    gpu_ordinal: Option<usize>,
     workers: usize,
     // Per-row start margins of this batch, row-major `n_rows x K` (replaces the intercepts).
     init: Option<&[f32]>,
 ) -> anyhow::Result<Vec<f32>> {
     #[cfg(feature = "cuda")]
-    if gpu_batch {
+    if let Some(ordinal) = gpu_ordinal {
         return owner
-            .gpu_predictor(0)?
+            .gpu_predictor(ordinal)?
             .predict_multi_margins_from(data, n_rows, upto, init);
     }
-    let _ = (gpu_batch, owner);
+    let _ = (gpu_ordinal, owner);
     score_contiguous_multi_from(
         &*inference.cpu_predictor()?,
         data,
@@ -1855,19 +1928,30 @@ fn ensure_gpu_prediction_available(use_gpu: bool) -> PyResult<()> {
     Ok(())
 }
 
-fn gpu_prediction_selected(
-    use_gpu: bool,
-    n_rows: usize,
-    n_features: usize,
-    work_per_row: usize,
-) -> bool {
-    // Full-row H2D competes with traversal work that touches only split
-    // features. Wide/shallow inputs can therefore favor CPU even at a large
-    // row count (confirmed by Epsilon 20k x 2000); require at least one unit
-    // of traversal work per transferred feature in addition to total work.
-    use_gpu
-        && work_per_row >= n_features
-        && n_rows.saturating_mul(work_per_row) >= AUTO_GPU_PREDICT_MIN_WORK
+#[derive(Clone, Copy)]
+enum CudaPrediction {
+    Legacy(bool),
+    Explicit(usize),
+}
+
+impl CudaPrediction {
+    fn enabled(self) -> bool {
+        !matches!(self, Self::Legacy(false))
+    }
+
+    fn select(self, rows: usize, features: usize, work_per_row: usize) -> Option<usize> {
+        match self {
+            Self::Explicit(ordinal) => Some(ordinal),
+            // For legacy use_gpu, compare traversal work with input transfer cost.
+            Self::Legacy(true)
+                if work_per_row >= features
+                    && rows.saturating_mul(work_per_row) >= AUTO_GPU_PREDICT_MIN_WORK =>
+            {
+                Some(0)
+            }
+            Self::Legacy(_) => None,
+        }
+    }
 }
 
 #[pyclass(name = "Model", module = "ferrisboost._core")]
@@ -2059,7 +2143,7 @@ impl PyModel {
         n_trees: Option<usize>,
         header: bool,
         predict_threads: usize,
-        use_gpu: bool,
+        cuda: CudaPrediction,
         missing: f32,
         init: Option<&[f32]>,
     ) -> PyResult<(usize, Vec<f32>)> {
@@ -2072,9 +2156,10 @@ impl PyModel {
                 n_trees,
                 header,
                 predict_threads,
-                use_gpu,
+                cuda,
                 missing,
                 init,
+                None,
             )?;
             let arr = arr
                 .cast::<numpy::PyArray2<f32>>()
@@ -2084,7 +2169,7 @@ impl PyModel {
         }
         let upto = n_trees.unwrap_or(self.inner.trees.len());
         let x = array_input(py, data)?;
-        self.multi_output_array_margins(py, x, upto, predict_threads, use_gpu, init)
+        self.multi_output_array_margins(py, x, upto, predict_threads, cuda, init)
     }
 
     /// Row-major `rows x K` margins of a multi-output model from one array,
@@ -2099,7 +2184,7 @@ impl PyModel {
         x: PyReadonlyArray2<'py, f32>,
         upto: usize,
         predict_threads: usize,
-        use_gpu: bool,
+        cuda: CudaPrediction,
         init: Option<&[f32]>,
     ) -> PyResult<(usize, Vec<f32>)> {
         let k = self.inner.num_outputs();
@@ -2121,12 +2206,12 @@ impl PyModel {
         }
         reject_reserved_max(&x)?;
         let work_per_row = self.prediction_work_per_row(upto);
-        if use_gpu {
+        if cuda.enabled() {
             let inference = self.inference_model().map_err(to_py_err)?;
-            if gpu_prediction_selected(use_gpu, n_rows, inference.n_features(), work_per_row) {
+            if let Some(_ordinal) = cuda.select(n_rows, inference.n_features(), work_per_row) {
                 #[cfg(feature = "cuda")]
                 {
-                    let predictor = self.gpu_predictor(0).map_err(to_py_err)?;
+                    let predictor = self.gpu_predictor(_ordinal).map_err(to_py_err)?;
                     let margins = if x.is_c_contiguous() && inference.is_identity(n_features) {
                         let data = x.as_slice()?;
                         py.detach(|| predictor.predict_multi_margins_from(data, n_rows, upto, init))
@@ -2178,7 +2263,7 @@ impl PyModel {
         n_trees: Option<usize>,
         header: bool,
         predict_threads: usize,
-        use_gpu: bool,
+        cuda: CudaPrediction,
         missing: f32,
         init: Option<&[f32]>,
     ) -> PyResult<Bound<'py, PyAny>> {
@@ -2191,9 +2276,10 @@ impl PyModel {
                 n_trees,
                 header,
                 predict_threads,
-                use_gpu,
+                cuda,
                 missing,
                 init,
+                None,
             );
         }
         let (n, mut margins) = self.multiclass_margins(
@@ -2202,7 +2288,7 @@ impl PyModel {
             n_trees,
             header,
             predict_threads,
-            use_gpu,
+            cuda,
             missing,
             init,
         )?;
@@ -2230,13 +2316,13 @@ impl PyModel {
         output_margin: bool,
         n_trees: Option<usize>,
         predict_threads: usize,
-        use_gpu: bool,
+        cuda: CudaPrediction,
         init: Option<&[f32]>,
     ) -> PyResult<Bound<'py, PyArray1<f32>>> {
         guard(|| {
             self.require_prediction_link(output_margin)
                 .map_err(to_py_err)?;
-            ensure_gpu_prediction_available(use_gpu)?;
+            ensure_gpu_prediction_available(cuda.enabled())?;
             if self.inner.num_outputs() > 1 {
                 return Err(PyValueError::new_err(
                     "multiclass predictions are two-dimensional; use Model.predict()",
@@ -2262,7 +2348,7 @@ impl PyModel {
             reject_reserved_max(&x)?;
             let upto = n_trees.unwrap_or(self.inner.trees.len());
             let work_per_row = self.prediction_work_per_row(upto);
-            let inference = if use_gpu {
+            let inference = if cuda.enabled() {
                 Some(self.inference_model().map_err(to_py_err)?)
             } else {
                 None
@@ -2270,11 +2356,11 @@ impl PyModel {
             let transfer_width = inference
                 .as_ref()
                 .map_or(n_features, |model| model.n_features());
-            if gpu_prediction_selected(use_gpu, n_rows, transfer_width, work_per_row) {
+            if let Some(_ordinal) = cuda.select(n_rows, transfer_width, work_per_row) {
                 #[cfg(feature = "cuda")]
                 {
                     let inference = inference.expect("CUDA selection built compact model");
-                    let predictor = self.gpu_predictor(0).map_err(to_py_err)?;
+                    let predictor = self.gpu_predictor(_ordinal).map_err(to_py_err)?;
                     let mut out = if x.is_c_contiguous() {
                         let data = x.as_slice()?;
                         if inference.is_identity(n_features) {
@@ -2338,11 +2424,17 @@ impl PyModel {
             } else {
                 let view = x.as_array();
                 py.detach(|| {
-                    score_rows(n_rows, workers, &mut pool, |row| {
-                        // Materialize only this logical row, never the whole matrix.
-                        let values = view.row(row).iter().copied().collect::<Vec<_>>();
-                        self.inner.predict_margin_upto(&values, upto)
-                    })
+                    score_rows(
+                        n_rows,
+                        workers,
+                        work_per_row.saturating_add(n_features),
+                        &mut pool,
+                        |row, values| {
+                            values.clear();
+                            values.extend(view.row(row).iter().copied());
+                            self.inner.predict_margin_upto(values, upto)
+                        },
+                    )
                 })
             }
             .map_err(to_py_err)?;
@@ -2350,6 +2442,100 @@ impl PyModel {
                 .map_err(to_py_err)?;
             Ok(PyArray1::from_vec(py, out))
         })
+    }
+
+    /// Deliver complete, ordered batches to either the array collector or Parquet writer.
+    #[allow(clippy::too_many_arguments)]
+    fn score_file_batches(
+        &self,
+        resolved: &crate::source::input::ResolvedInput,
+        inference: &crate::inference::CompactInferenceModel,
+        upto: usize,
+        header: bool,
+        ingest_workers: usize,
+        missing: f32,
+        init: Option<&[f32]>,
+        output_margin: bool,
+        predict_threads: usize,
+        predict_worker_cap: usize,
+        cuda: CudaPrediction,
+        known_gpu_selection: Option<Option<usize>>,
+        vulkan: Option<&vulkan_predict::Session>,
+        mut consume: impl FnMut(Vec<f32>) -> anyhow::Result<()>,
+    ) -> anyhow::Result<usize> {
+        let features = inference.canonical_features();
+        let width = features.len();
+        let outputs = self.inner.num_outputs();
+        let work = self.prediction_work_per_row(upto);
+        let mut offset = 0;
+        let mut pool = None;
+        let mut cpu_predictor = None;
+        #[cfg(feature = "cuda")]
+        let mut gpu_predictor = match cuda {
+            CudaPrediction::Explicit(ordinal) => Some(self.gpu_predictor(ordinal)?),
+            CudaPrediction::Legacy(_) => None,
+        };
+        crate::source::predict_input::for_each_projected_contiguous_batch(
+            resolved,
+            &self.inner.feature_names,
+            self.inner.n_features,
+            features,
+            header,
+            ingest_workers,
+            missing,
+            &self.inner.feature_types,
+            self.inner.categories.as_deref(),
+            |data, rows| {
+                let end = offset + rows * outputs;
+                let batch_init = init
+                    .map(|m| {
+                        m.get(offset..end)
+                            .context("base_margin has fewer rows than the data")
+                    })
+                    .transpose()?;
+                offset = end;
+                let ordinal = known_gpu_selection.unwrap_or_else(|| cuda.select(rows, width, work));
+                let workers =
+                    resolved_predict_workers(predict_threads, predict_worker_cap, rows, work);
+                let mut margins = if let Some(session) = vulkan {
+                    Python::attach(|py| -> PyResult<_> {
+                        let matrix = PyArray1::from_slice(py, data).reshape([rows, width])?;
+                        session.margins(py, &matrix, batch_init)
+                    })?
+                } else if outputs > 1 {
+                    score_multi_output_batch(
+                        self, inference, upto, data, rows, ordinal, workers, batch_init,
+                    )?
+                } else {
+                    #[cfg(feature = "cuda")]
+                    if let Some(index) = ordinal {
+                        if gpu_predictor.is_none() {
+                            gpu_predictor = Some(self.gpu_predictor(index)?);
+                        }
+                        let predictor = gpu_predictor.as_ref().expect("initialized GPU predictor");
+                        let mut values =
+                            predictor.predict_margins_from(data, rows, upto, batch_init)?;
+                        self.transform_margins(&mut values, output_margin)?;
+                        return consume(values);
+                    }
+                    if cpu_predictor.is_none() {
+                        cpu_predictor = Some(inference.cpu_predictor()?);
+                    }
+                    score_contiguous_rows_from(
+                        cpu_predictor.as_ref().expect("initialized CPU predictor"),
+                        data,
+                        rows,
+                        width,
+                        upto,
+                        workers,
+                        &mut pool,
+                        batch_init,
+                    )?
+                };
+                let labels = self.transform_margins(&mut margins, output_margin)?;
+                consume(labels.unwrap_or(margins))
+            },
+        )
     }
 
     /// `predict_files` with an optional per-row starting margin (`base_margin`,
@@ -2364,41 +2550,23 @@ impl PyModel {
         n_trees: Option<usize>,
         header: bool,
         predict_threads: usize,
-        use_gpu: bool,
+        cuda: CudaPrediction,
         missing: f32,
         init: Option<&[f32]>,
+        vulkan: Option<&vulkan_predict::Session>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        ensure_gpu_prediction_available(use_gpu)?;
+        ensure_gpu_prediction_available(cuda.enabled())?;
         let resolved = crate::source::input::resolve(&path_specs)
             .map_err(|e| PyValueError::new_err(format!("{e}")))?;
 
         self.check_file_schema(&resolved, header)?;
 
-        let names = self.inner.feature_names.clone();
-        let canonical_n_features = self.inner.n_features;
         let upto = n_trees.unwrap_or(self.inner.trees.len());
         self.require_prediction_link(output_margin)
             .map_err(to_py_err)?;
         let k_out = self.inner.num_outputs();
-        // 多分类:文件只读一遍。每个 batch 只读各类别视图用到的特征的**并集**,
-        // 然后每个类别视图在内存里 gather 自己(压缩过)的特征子集、用自己的
-        // 单输出预测器打分,按行交错后做 softmax / argmax。
-        let multiclass: Option<Arc<crate::inference::CompactInferenceModel>> = if k_out > 1 {
-            Some(self.inference_model().map_err(to_py_err)?)
-        } else {
-            None
-        };
-        let single = if k_out == 1 {
-            Some(self.inference_model().map_err(to_py_err)?)
-        } else {
-            None
-        };
-        let projected_features: Vec<usize> = match (&single, &multiclass) {
-            (Some(inference), _) => inference.canonical_features().to_vec(),
-            (None, Some(inference)) => inference.canonical_features().to_vec(),
-            (None, None) => unreachable!("either a single or a multi-output predictor"),
-        };
-        let n_features = projected_features.len();
+        let inference = self.inference_model().map_err(to_py_err)?;
+        let n_features = inference.canonical_features().len();
         let mut out: Vec<f32> = Vec::new();
         let rows_total = if resolved.format == crate::source::input::InputFormat::Parquet {
             resolved
@@ -2419,11 +2587,14 @@ impl PyModel {
             n_features.max(1),
         );
         let work_per_row = self.prediction_work_per_row(upto);
-        let known_gpu_selection = rows_total
-            .and_then(|rows| usize::try_from(rows).ok())
-            .map(|rows| gpu_prediction_selected(use_gpu, rows, n_features, work_per_row));
+        let known_gpu_selection = match cuda {
+            CudaPrediction::Explicit(ordinal) => Some(Some(ordinal)),
+            CudaPrediction::Legacy(_) => rows_total
+                .and_then(|rows| usize::try_from(rows).ok())
+                .map(|rows| cuda.select(rows, n_features, work_per_row)),
+        };
         let (ingest_workers, predict_worker_cap, oversubscribed) =
-            if known_gpu_selection == Some(true) {
+            if vulkan.is_some() || known_gpu_selection.flatten().is_some() {
                 (initially_resolved_ingest, 1, false)
             } else {
                 prediction_pipeline_workers(
@@ -2449,106 +2620,23 @@ impl PyModel {
             ingest_workers,
             rows_total,
         );
-        let mut predict_pool = None;
-        let mut row_offset = 0usize;
         let rows = py
             .detach(|| {
-                #[cfg(feature = "cuda")]
-                let mut gpu_predictor = None;
-                let mut cpu_predictor = None;
-                crate::source::predict_input::for_each_projected_contiguous_batch(
+                self.score_file_batches(
                     &resolved,
-                    &names,
-                    canonical_n_features,
-                    &projected_features,
+                    &inference,
+                    upto,
                     header,
                     ingest_workers,
                     missing,
-                    &self.inner.feature_types,
-                    self.inner.categories.as_deref(),
-                    |data, n_rows| {
-                        // This batch's slice of the per-row start (row-major
-                        // `n_rows x k_out`); batches arrive in file/row order.
-                        let batch_init = match init {
-                            Some(m) => {
-                                let (lo, hi) = (row_offset * k_out, (row_offset + n_rows) * k_out);
-                                anyhow::ensure!(
-                                    hi <= m.len(),
-                                    "base_margin has fewer rows than the data"
-                                );
-                                Some(&m[lo..hi])
-                            }
-                            None => None,
-                        };
-                        row_offset += n_rows;
-                        let gpu_batch = known_gpu_selection.unwrap_or_else(|| {
-                            gpu_prediction_selected(use_gpu, n_rows, n_features, work_per_row)
-                        });
-                        if let Some(inference) = &multiclass {
-                            let workers = resolved_predict_workers(
-                                predict_threads,
-                                predict_worker_cap,
-                                n_rows,
-                                work_per_row,
-                            );
-                            let mut margins = score_multi_output_batch(
-                                self, inference, upto, data, n_rows, gpu_batch, workers, batch_init,
-                            )?;
-                            if let Some(labels) =
-                                self.transform_margins(&mut margins, output_margin)?
-                            {
-                                out.extend(labels);
-                            } else {
-                                out.extend(margins);
-                            }
-                            return Ok(());
-                        }
-                        let inference = single.as_ref().expect("single-output inference");
-                        #[cfg(feature = "cuda")]
-                        if gpu_batch {
-                            let predictor = match &gpu_predictor {
-                                Some(predictor) => Arc::clone(predictor),
-                                None => {
-                                    let predictor = self.gpu_predictor(0)?;
-                                    gpu_predictor = Some(Arc::clone(&predictor));
-                                    predictor
-                                }
-                            };
-                            let mut batch =
-                                predictor.predict_margins_from(data, n_rows, upto, batch_init)?;
-                            self.transform_margins(&mut batch, output_margin)?;
-                            out.extend(batch);
-                            return Ok(());
-                        }
-                        let _ = gpu_batch;
-                        let workers = resolved_predict_workers(
-                            predict_threads,
-                            predict_worker_cap,
-                            n_rows,
-                            work_per_row,
-                        );
-                        let predictor = match &cpu_predictor {
-                            Some(predictor) => Arc::clone(predictor),
-                            None => {
-                                let predictor = inference.cpu_predictor()?;
-                                cpu_predictor = Some(Arc::clone(&predictor));
-                                predictor
-                            }
-                        };
-                        let mut batch = score_contiguous_rows_from(
-                            &predictor,
-                            data,
-                            n_rows,
-                            n_features,
-                            upto,
-                            workers,
-                            &mut predict_pool,
-                            batch_init,
-                        )?;
-                        self.transform_margins(&mut batch, output_margin)?;
-                        // Batch completion order is irrelevant: the reader yields
-                        // batches in canonical file/row order and this callback
-                        // commits each complete batch synchronously.
+                    init,
+                    output_margin,
+                    predict_threads,
+                    predict_worker_cap,
+                    cuda,
+                    known_gpu_selection,
+                    vulkan,
+                    |batch| {
                         out.extend(batch);
                         Ok(())
                     },
@@ -2636,10 +2724,10 @@ impl PyModel {
             return Ok(Arc::clone(predictor));
         }
         let inference = self.inference_model()?;
-        let predictor = Arc::new(crate::backend::cuda::GpuInferenceModel::from_compact(
-            &inference,
-            device_ordinal,
-        )?);
+        let predictor = Arc::new(
+            crate::backend::cuda::GpuInferenceModel::from_compact(&inference, device_ordinal)
+                .with_context(|| format!("initialize prediction on cuda:{device_ordinal}"))?,
+        );
         cache.insert(device_ordinal, Arc::clone(&predictor));
         Ok(predictor)
     }
@@ -2655,7 +2743,11 @@ impl PyModel {
                         predict_threads=0, use_gpu=false, iteration_range=None,
                         pred_contribs=false, approx_contribs=false, pred_interactions=false,
                         pred_leaf=false, missing=f64::NAN, base_margin=None,
-                        strict_shape=false))]
+                        strict_shape=false, device=None))]
+    /// Use device="cuda" or "cuda:N" to score every batch on CUDA ordinal 0
+    /// or N. With no device, use_gpu=True retains automatic CPU/CUDA selection.
+    /// CUDA SHAP and leaf predictions currently support ordinal 0.
+    /// Vulkan selectors support scores, margins and leaf indices.
     /// 预测。`data` 可以是:
     ///
     /// * 文件路径 / 路径列表 / 目录 / glob —— 走 Rust 的文件路径,
@@ -2681,6 +2773,7 @@ impl PyModel {
         missing: f64,
         base_margin: Option<&Bound<'py, PyAny>>,
         strict_shape: bool,
+        device: Option<&str>,
     ) -> PyResult<Bound<'py, PyAny>> {
         // `strict_shape` (XGBoost semantics) only reshapes the finished output,
         // so it is applied to the ordinary result of the same call.
@@ -2701,6 +2794,7 @@ impl PyModel {
                 missing,
                 base_margin,
                 false,
+                device,
             )?;
             let request = explain::ExplainRequest {
                 contribs: pred_contribs,
@@ -2709,6 +2803,14 @@ impl PyModel {
                 leaf: pred_leaf,
             };
             return self.strict_shaped(out, request);
+        }
+        let backend = vulkan_predict::device(device, use_gpu)?;
+        if matches!(backend, vulkan_predict::Device::Vulkan(_))
+            && (pred_contribs || approx_contribs || pred_interactions)
+        {
+            return Err(pyo3::exceptions::PyNotImplementedError::new_err(
+                "Vulkan prediction does not support SHAP contributions or interactions",
+            ));
         }
         // `missing` (XGBoost semantics): feature values equal to it score as
         // NaN. Array-likes are normalized (and the sentinel mapped) here, once,
@@ -2743,6 +2845,7 @@ impl PyModel {
                         f64::from(missing),
                         base_margin,
                         false,
+                        device,
                     );
                 }
             }
@@ -2755,6 +2858,26 @@ impl PyModel {
             _ => None,
         };
         let init = margin_values.as_deref();
+        let (cuda, leaf_device) = match backend {
+            vulkan_predict::Device::Cuda(cuda) => (cuda, None),
+            vulkan_predict::Device::Vulkan(selector) if pred_leaf => {
+                (CudaPrediction::Legacy(false), Some(selector))
+            }
+            vulkan_predict::Device::Vulkan(selector) => {
+                return vulkan_predict::predict(
+                    self,
+                    py,
+                    data,
+                    selector,
+                    output_margin,
+                    n_trees,
+                    header,
+                    predict_threads,
+                    missing,
+                    init,
+                );
+            }
+        };
         // SHAP contributions / interactions / leaf indices: on the CPU, or on
         // the device with `use_gpu` (same values bit for bit). Single code path
         // for all objectives and inputs.
@@ -2765,6 +2888,13 @@ impl PyModel {
             leaf: pred_leaf,
         };
         if explain.any() {
+            if let CudaPrediction::Explicit(ordinal) = cuda {
+                if ordinal != 0 {
+                    return Err(pyo3::exceptions::PyNotImplementedError::new_err(format!(
+                        "CUDA SHAP and leaf prediction support ordinal 0 only, requested cuda:{ordinal}"
+                    )));
+                }
+            }
             return self.predict_explain(
                 py,
                 data,
@@ -2773,12 +2903,13 @@ impl PyModel {
                 n_trees,
                 header,
                 predict_threads,
-                use_gpu,
+                cuda.enabled(),
                 missing,
                 init,
+                leaf_device,
             );
         }
-        ensure_gpu_prediction_available(use_gpu)?;
+        ensure_gpu_prediction_available(cuda.enabled())?;
         if self.inner.num_outputs() > 1 {
             return self.predict_multiclass(
                 py,
@@ -2787,7 +2918,7 @@ impl PyModel {
                 n_trees,
                 header,
                 predict_threads,
-                use_gpu,
+                cuda,
                 missing,
                 init,
             );
@@ -2801,22 +2932,15 @@ impl PyModel {
                 n_trees,
                 header,
                 predict_threads,
-                use_gpu,
+                cuda,
                 missing,
                 init,
+                None,
             );
         }
         let x: PyReadonlyArray2<'py, f32> = array_input(py, data)?;
-        self.predict_array_from(
-            py,
-            x,
-            output_margin,
-            n_trees,
-            predict_threads,
-            use_gpu,
-            init,
-        )
-        .map(Bound::into_any)
+        self.predict_array_from(py, x, output_margin, n_trees, predict_threads, cuda, init)
+            .map(Bound::into_any)
     }
 
     #[pyo3(signature = (x, output_margin=false, n_trees=None, *,
@@ -2836,7 +2960,7 @@ impl PyModel {
             output_margin,
             n_trees,
             predict_threads,
-            use_gpu,
+            CudaPrediction::Legacy(use_gpu),
             None,
         )
     }
@@ -2871,8 +2995,9 @@ impl PyModel {
             n_trees,
             header,
             predict_threads,
-            use_gpu,
+            CudaPrediction::Legacy(use_gpu),
             missing,
+            None,
             None,
         )
     }
@@ -2882,7 +3007,7 @@ impl PyModel {
     /// Parquet encoding/output with the next ingest/score batch.
     #[pyo3(signature = (data, output_path, output_margin=false, n_trees=None, header=true, *,
                         predict_threads=0, prediction_column="prediction",
-                        iteration_range=None, missing=f64::NAN, base_margin=None))]
+                        iteration_range=None, missing=f64::NAN, base_margin=None, device=None))]
     #[allow(clippy::too_many_arguments)] // Public output/lifecycle options are independently specified.
     fn predict_to_parquet(
         &self,
@@ -2897,7 +3022,9 @@ impl PyModel {
         iteration_range: Option<(usize, usize)>,
         missing: f64,
         base_margin: Option<&Bound<'_, PyAny>>,
+        device: Option<&str>,
     ) -> PyResult<usize> {
+        let backend = vulkan_predict::device(device, false)?;
         let missing = crate::source::validate_missing(missing)
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
         let mut n_trees = n_trees;
@@ -2917,6 +3044,7 @@ impl PyModel {
                         None,
                         f64::from(missing),
                         base_margin,
+                        device,
                     );
                 }
             }
@@ -2947,6 +3075,7 @@ impl PyModel {
                 predict_threads,
                 missing,
                 init,
+                backend,
             )
         })
     }
@@ -3165,7 +3294,7 @@ impl PyModel {
             .map(|a| a.as_slice().to_vec())
     }
 
-    /// 多分类的类别数;其它模型是 1。
+    /// Number of classes or quantiles for multi-output models, otherwise 1.
     #[getter]
     fn num_class(&self) -> usize {
         self.inner.num_outputs()
@@ -3256,6 +3385,7 @@ enum MetricSpec {
 }
 
 struct Parsed {
+    vulkan: Option<String>,
     params: TrainParams,
     grow_policy: crate::types::GrowPolicy,
     /// 用户**显式**传进来的 `cols_per_block`;`None` 表示交给启发式。
@@ -3366,6 +3496,14 @@ fn parse_interaction_constraints(
 }
 
 impl Parsed {
+    fn backend_label(&self) -> String {
+        if let Some(selector) = &self.vulkan {
+            return selector.clone();
+        }
+        self.device
+            .map_or_else(|| "cpu".into(), |ord| format!("cuda:{ord}"))
+    }
+
     /// 按 schema 解析单调约束,写进 `params.monotone_constraints`。
     ///
     /// `feature_names` 为空 = 位置模式(numpy、无表头 CSV),此时按列名给的
@@ -3461,13 +3599,37 @@ impl Parsed {
 
 impl Parsed {
     /// 组装 TrainConfig,同时返回 early stopping 的方向(看最后一个 metric)。
-    fn train_config(&self) -> PyResult<(TrainConfig, bool)> {
+    fn train_config(
+        &self,
+        training_rows: usize,
+        feature_count: usize,
+    ) -> PyResult<(TrainConfig, bool)> {
         let mut cfg = TrainConfig {
             base_score: self.base_score,
             quiet: self.quiet,
             group_ptr: self.group_ptr.clone(),
             ..TrainConfig::new(self.params.clone(), self.objective)
         };
+        if let Some(selector) = &self.vulkan {
+            if self.params.gpu_math == crate::types::GpuMath::Fast {
+                return Err(PyValueError::new_err(
+                    "Vulkan training supports gpu_math=exact",
+                ));
+            }
+            if self.params.device_quantize == Some(true) {
+                return Err(PyValueError::new_err("device_quantize=True requires CUDA"));
+            }
+            let (backend, budget) = vulkan_hist::VulkanHist::new(
+                selector,
+                self.params.max_depth,
+                &self.params,
+                training_rows,
+                feature_count,
+            )
+            .map_err(to_py_err)?;
+            cfg.params.gpu_memory_budget = budget;
+            cfg.histogram_backend = Some(Box::new(backend));
+        }
         if let Some(descriptor) = &self.custom_objective {
             cfg.custom_objective =
                 Some(Python::attach(|py| descriptor.borrow(py).to_objective(py)));
@@ -3589,7 +3751,10 @@ fn parse_params(d: &Bound<'_, PyDict>) -> PyResult<Parsed> {
                 "hist_nodes_per_batch must be in 1..=32",
             ));
         }
-        Some(cap)
+        // Preserve explicit caps. Automatic plans can spend verified cache
+        // savings on extra sibling pairs without enlarging the reservation.
+        (requested_hist_cap.is_some() || std::env::var_os("FB_HIST_NODES_PER_BATCH").is_some())
+            .then_some(cap)
     } else {
         requested_hist_cap
     };
@@ -3679,7 +3844,11 @@ fn parse_params(d: &Bound<'_, PyDict>) -> PyResult<Parsed> {
     objective
         .validate_params()
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
-    let mut parsed = Parsed {
+    let parsed = Parsed {
+        vulkan: requested_device
+            .as_ref()
+            .filter(|d| *d == "vulkan" || d.starts_with("vulkan:"))
+            .cloned(),
         grow_policy: d
             .get_item("grow_policy")?
             .map(|value| {
@@ -3753,6 +3922,7 @@ fn parse_params(d: &Bound<'_, PyDict>) -> PyResult<Parsed> {
             let raw = requested_device;
             match raw.as_deref() {
                 None | Some("cpu") => None,
+                Some(d) if d == "vulkan" || d.starts_with("vulkan:") => None,
                 Some(d) if d == "cuda" || d == "gpu" => Some(0),
                 Some(d) if d.starts_with("cuda:") => {
                     Some(d[5..].parse::<usize>().map_err(|_| {
@@ -3761,7 +3931,7 @@ fn parse_params(d: &Bound<'_, PyDict>) -> PyResult<Parsed> {
                 }
                 Some(other) => {
                     return Err(PyValueError::new_err(format!(
-                        "device must be \"cpu\" / \"cuda\" / \"cuda:N\", got {other:?}"
+                        "device must be \"cpu\" / \"cuda\" / \"cuda:N\" / \"vulkan\" / \"vulkan:N[,M]\", got {other:?}"
                     )))
                 }
             }
@@ -4271,7 +4441,7 @@ fn train_dense(
     // ⚠️ **GPU 和 CPU 用不同的块宽解析器。** GPU streaming 的启发式是拿
     // GPU 墙钟测出来的(块数拐点),套到 CPU 上没有证据支持;反过来也一样。
     // 这里是 Python 侧唯一一次决定物理块宽的地方。
-    let plan = resolve_blocking(&cfg, n_features, Some(n_rows as u64))?;
+    let plan = resolve_blocking(&cfg, n_features, Some(n_rows as u64), false)?;
     cfg.params.cols_per_block = plan.effective;
     let user_gpu = user_gpu_geometry(&cfg);
     // 规划器解出来的几何是权威的(见 `BlockingPlan`)。
@@ -4448,7 +4618,7 @@ fn train_dense(
     let device = cfg.device;
     // Dense adapters pass optional schema names; resolve native constraints once.
     cfg.resolve_monotone(n_features, feature_names.as_deref().unwrap_or(&[]))?;
-    let (mut train_cfg, lower_is_better) = cfg.train_config()?;
+    let (mut train_cfg, lower_is_better) = cfg.train_config(n_rows, n_features)?;
     train_cfg.label_upper_bound = upper;
     train_cfg.eval_upper_bounds = eval_upper;
     let k_out = train_cfg.objective.num_outputs();
@@ -4552,7 +4722,7 @@ fn train_dense(
     if !cfg.quiet {
         eprintln!(
             "TRAIN backend={} trees={} seconds={:.3}",
-            device.map_or_else(|| "cpu".to_string(), |d| format!("cuda:{d}")),
+            cfg.backend_label(),
             model.trees.len(),
             train_started.elapsed().as_secs_f64()
         );
@@ -4877,12 +5047,13 @@ fn train_file(
     // 之前不知道特征数,而自动选块宽需要它;单独 peek 一次(只读 footer /
     // 只推断 schema,不解压数据)就能把策略决定留在这一层,
     // 不必把 `nthread` 传进底层的 `partition_features`。
-    let n_features = match fmt {
-        "parquet" => parquet_source::peek_n_features(path, targets),
+    let (n_features, dictionary_input) = match fmt {
+        "parquet" => parquet_source::peek_feature_layout(path, targets),
         "csv" => csv_source::n_features_from_schema(
             csv_preflight.as_deref().expect("CSV preflight exists"),
             targets,
-        ),
+        )
+        .map(|count| (count, false)),
         other => Err(anyhow::anyhow!("unknown format {other:?}")),
     }
     .map_err(|e| PyValueError::new_err(format!("failed to read the schema of {path}: {e}")))?;
@@ -4957,7 +5128,7 @@ fn train_file(
     };
     let user_gpu = user_gpu_geometry(&cfg);
     if !deferred_gpu_plan {
-        let plan = resolve_blocking(&cfg, n_features, n_rows_peek)?;
+        let plan = resolve_blocking(&cfg, n_features, n_rows_peek, dictionary_input)?;
         cfg.params.cols_per_block = plan.effective;
         // 规划器解出来的几何是权威的(见 `BlockingPlan`)。
         apply_resolved_geometry(&mut cfg, &plan);
@@ -5169,43 +5340,73 @@ fn train_file(
         let names = parquet_source::feature_names_of(&paths[0], targets).map_err(to_py_err)?;
         cfg.resolve_monotone(n_features, &names)?;
         margin::continued_feature_names(prior_model.as_deref(), names.clone())?;
-        let (mut train_cfg, lower_is_better) = cfg.train_config()?;
-        train_cfg.prior_model = prior_model.as_ref().map(|p| p.inner.clone());
+        let prepare = || -> PyResult<_> {
+            let (mut train_cfg, lower_is_better) =
+                cfg.train_config(n_rows_peek.unwrap_or(0) as usize, n_features)?;
+            train_cfg.prior_model = prior_model.as_ref().map(|p| p.inner.clone());
+            let callbacks = build_callbacks(
+                lower_is_better,
+                early_stopping_rounds,
+                verbose_eval,
+                callbacks,
+            )?;
+            if !cfg.quiet && device.is_none() {
+                eprintln!(
+                    "CPU_THREADS requested={} resolved={}",
+                    train_cfg.params.nthread,
+                    effective_nthread(train_cfg.params.nthread)
+                );
+            }
+            Ok((train_cfg, callbacks))
+        };
+        let width = cfg.params.cols_per_block;
+        let open = || {
+            ParquetBlockSource::open_with_cache_observed(
+                path,
+                targets,
+                max_bin,
+                width,
+                QuantizedCacheOptions {
+                    budget_bytes: cache_budget_bytes,
+                    path: persistent_cache_path.clone(),
+                },
+                ingest_threads,
+                |phase, readers, transforms| {
+                    if !ingest_quiet {
+                        eprintln!("INGEST_PLAN phase={phase} reader_slots={readers} transform_threads={transforms} inline_reader={} total_budget={ingest_threads}", readers == 1);
+                    }
+                },
+            )
+        };
+        // Keep Python imports and device creation on the caller. Only the
+        // existing Rust column reader runs concurrently. Never publish a
+        // persistent cache before setup succeeds or outlive a borrowed input.
+        let overlap = cfg.vulkan.is_some()
+            && persistent_cache_path.is_none()
+            && ingest_threads > 1
+            && cfg.params.gpu_math != crate::types::GpuMath::Fast
+            && cfg.params.device_quantize != Some(true);
+        let ((mut train_cfg, callbacks), opened) = if overlap {
+            std::thread::scope(|scope| -> PyResult<_> {
+                let reader = std::thread::Builder::new().spawn_scoped(scope, &open);
+                let setup = prepare();
+                let result = match reader {
+                    Ok(handle) => handle
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+                    Err(_) => return Ok((setup?, open())),
+                };
+                Ok((setup?, result))
+            })?
+        } else {
+            (prepare()?, open())
+        };
         let Callbacks {
             list: mut cbs,
             history: handle,
             error: cb_error,
-        } = build_callbacks(
-            lower_is_better,
-            early_stopping_rounds,
-            verbose_eval,
-            callbacks,
-        )?;
-        if !cfg.quiet && device.is_none() {
-            eprintln!(
-                "CPU_THREADS requested={} resolved={}",
-                train_cfg.params.nthread,
-                effective_nthread(train_cfg.params.nthread)
-            );
-        }
-        let cache_options = QuantizedCacheOptions {
-            budget_bytes: cfg.cache_budget_bytes,
-            path: cfg.cache_path.as_ref().map(std::path::PathBuf::from),
-        };
-        let (src, labels) = ParquetBlockSource::open_with_cache_observed(
-            path,
-            targets,
-            cfg.params.max_bin,
-            cfg.params.cols_per_block,
-            cache_options,
-            ingest_threads,
-            |phase, readers, transforms| {
-                if !ingest_quiet {
-                    eprintln!("INGEST_PLAN phase={phase} reader_slots={readers} transform_threads={transforms} inline_reader={} total_budget={ingest_threads}", readers == 1);
-                }
-            },
-        )
-        .map_err(to_py_err)?;
+        } = callbacks;
+        let (src, labels) = opened.map_err(to_py_err)?;
         refine_gpu_plan_for_source(&cfg, user_gpu, n_features, &src, &mut train_cfg.params)?;
         // 权重是单独一列,不进量化缓存;每次 open 都从源文件读。
         let read_weights = |p: &std::path::Path| -> PyResult<Option<Vec<f32>>> {
@@ -5369,7 +5570,7 @@ fn train_file(
         if !cfg.quiet {
             eprintln!(
                 "TRAIN backend={} trees={} seconds={:.3}",
-                device.map_or_else(|| "cpu".to_string(), |d| format!("cuda:{d}")),
+                cfg.backend_label(),
                 model.trees.len(),
                 train_started.elapsed().as_secs_f64()
             );
@@ -5417,7 +5618,7 @@ fn train_file(
         let mut planned: Option<BlockingPlan> = None;
         let mut plan_err: Option<PyErr> = None;
         let mut choose = |rows: u64| -> anyhow::Result<usize> {
-            match resolve_blocking(&cfg, n_features, Some(rows)) {
+            match resolve_blocking(&cfg, n_features, Some(rows), false) {
                 Ok(plan) => {
                     let width = plan.effective;
                     planned = Some(plan);
@@ -5472,7 +5673,7 @@ fn train_file(
     }
     cfg.resolve_monotone(n_features, &ds.feature_names)?;
     margin::continued_feature_names(prior_model.as_deref(), ds.feature_names.clone())?;
-    let (mut train_cfg, lower_is_better) = cfg.train_config()?;
+    let (mut train_cfg, lower_is_better) = cfg.train_config(ds.source.n_rows(), n_features)?;
     train_cfg.prior_model = prior_model.as_ref().map(|p| p.inner.clone());
     if let Some(upper_name) = label_upper_owned.as_deref() {
         let upper = margin::read_bound_column(&resolved, upper_name, header)
@@ -5607,7 +5808,7 @@ fn train_file(
     if !cfg.quiet {
         eprintln!(
             "TRAIN backend={} trees={} seconds={:.3}",
-            device.map_or_else(|| "cpu".to_string(), |d| format!("cuda:{d}")),
+            cfg.backend_label(),
             model.trees.len(),
             train_started.elapsed().as_secs_f64()
         );
@@ -5694,14 +5895,77 @@ fn rank_score(
     Ok(m.score(pred, label, weight.as_deref(), Some(&group_ptr)))
 }
 
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn _gpu_work_unit(
+    rows: usize,
+    features: usize,
+    bins: usize,
+    nodes: usize,
+    cached_parents: usize,
+    tiles: usize,
+    max_batch: usize,
+    max_lanes: usize,
+    workspace_bytes: usize,
+) -> PyResult<(usize, usize, usize, usize, usize)> {
+    let plan = crate::gpu_mem_plan::work::frontier(
+        rows,
+        features,
+        bins,
+        nodes,
+        cached_parents,
+        tiles,
+        max_batch,
+        max_lanes,
+        workspace_bytes,
+    )
+    .ok_or_else(|| PyValueError::new_err("GPU workspace cannot hold a complete work unit"))?;
+    Ok((
+        plan.batch,
+        plan.lanes,
+        plan.misses,
+        plan.redundant_rows,
+        plan.launches,
+    ))
+}
+
+#[pyfunction]
+fn _vulkan_devices(py: Python<'_>) -> PyResult<Vec<Py<PyDict>>> {
+    vulkan_hist::gpu::enumerate()
+        .map_err(to_py_err)?
+        .into_iter()
+        .map(|info| {
+            let item = PyDict::new(py);
+            item.set_item("index", info.index)?;
+            item.set_item("name", info.name)?;
+            item.set_item("type", info.kind)?;
+            item.set_item("vendor_id", info.vendor_id)?;
+            Ok(item.unbind())
+        })
+        .collect()
+}
+
+#[pyfunction]
+fn _drain_vulkan() {
+    vulkan_hist::predict::drain();
+}
+
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(_vulkan_devices, m)?)?;
+    m.add_function(wrap_pyfunction!(discovery::_list_gpus, m)?)?;
+    m.add_function(wrap_pyfunction!(_drain_vulkan, m)?)?;
+    m.add_function(wrap_pyfunction!(_gpu_work_unit, m)?)?;
     m.add_class::<PyModel>()?;
     m.add_class::<crate::python_metric::PyCustomMetric>()?;
     m.add_class::<crate::python_objective::PyCustomObjective>()?;
     m.add_function(wrap_pyfunction!(rank_score, m)?)?;
     m.add_function(wrap_pyfunction!(train_dense, m)?)?;
     m.add_function(wrap_pyfunction!(train_file, m)?)?;
-    m.add("__version__", env!("CARGO_PKG_VERSION"))?;
+    // PEP 440 spelling of the Cargo release candidate.
+    m.add(
+        "__version__",
+        env!("CARGO_PKG_VERSION").replace("-rc.", "rc"),
+    )?;
     Ok(())
 }

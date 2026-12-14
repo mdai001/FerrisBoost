@@ -256,6 +256,7 @@ impl PyModel {
         use_gpu: bool,
         missing: f32,
         margin: Option<&[f32]>,
+        leaf_device: Option<&str>,
     ) -> PyResult<Bound<'py, PyAny>> {
         guard(|| {
             let kind = request.kind()?;
@@ -282,7 +283,16 @@ impl PyModel {
                 // Explanations are exactly zero for a feature no tree splits on, so
                 // only the used columns are read; they are scattered into a
                 // full-width, zero-filled row block (the output keeps every feature).
-                let projected = self.inner.used_split_features(upto);
+                // Compact feature remapping preserves the node order within each tree.
+                let (projected, vk) = if let Some(selector) = leaf_device {
+                    let compact = self.inference_model().map_err(to_py_err)?;
+                    let session = vulkan_predict::Session::open_leaves(
+                        py, selector, compact.model(), upto,
+                    )?;
+                    (compact.canonical_features().to_vec(), Some(session))
+                } else {
+                    (self.inner.used_split_features(upto), None)
+                };
                 let full_width = projected.len() == n_features;
                 let initially_resolved_ingest = resolved_ingest_workers(
                     self.ingest_threads,
@@ -331,6 +341,15 @@ impl PyModel {
                                     None => None,
                                 };
                                 row_offset += n_rows;
+                                if let Some(session) = vk.as_ref() {
+                                    return Python::attach(|py| -> anyhow::Result<()> {
+                                        let x = PyArray1::from_slice(py, batch)
+                                            .reshape([n_rows, projected.len()])?;
+                                        let leaves = session.leaves(py, &x, upto)?;
+                                        out.extend(leaves.readonly().as_array().iter().copied());
+                                        Ok(())
+                                    });
+                                }
                                 let batch = if full_width {
                                     batch
                                 } else {
@@ -392,6 +411,15 @@ impl PyModel {
                 return Err(PyValueError::new_err(format!(
                     "prediction data at row {r}, column {c} is f32::MAX: this value is reserved for the missing-value split boundary and is rejected in training and prediction; rescale this feature first"
                 )));
+            }
+            if let Some(selector) = leaf_device {
+                if margin.is_some_and(|m| n_rows.checked_mul(self.inner.num_outputs()) != Some(m.len())) {
+                    return Err(PyValueError::new_err("base_margin length does not match rows and outputs"));
+                }
+                let mut session = vulkan_predict::Session::open_leaves(py, selector, &self.inner, upto)?;
+                let result = session.leaves(py, &x, upto)?;
+                session.close(py)?;
+                return Ok(result.into_any());
             }
             let gathered;
             let rows: &[f32] = if x.is_c_contiguous() {

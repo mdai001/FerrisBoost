@@ -485,8 +485,25 @@ pub fn peek_n_features<'a>(
     path: impl AsRef<Path>,
     label: impl Into<Targets<'a>>,
 ) -> anyhow::Result<usize> {
-    let (idx, _) = feature_columns(path.as_ref(), label)?;
-    Ok(idx.len())
+    peek_feature_layout(path, label).map(|(count, _)| count)
+}
+
+// Inspect projected features in the same footer read used to count them.
+// Dictionary labels and ignored columns do not constrain the GPU plan.
+pub(crate) fn peek_feature_layout<'a>(
+    path: impl AsRef<Path>,
+    label: impl Into<Targets<'a>>,
+) -> anyhow::Result<(usize, bool)> {
+    let builder = ParquetRecordBatchReaderBuilder::try_new(File::open(path)?)?;
+    let schema = builder.schema();
+    let (idx, _) = features_in_schema(schema, label.into())?;
+    let dictionary = idx.iter().any(|&i| {
+        matches!(
+            schema.field(i).data_type(),
+            arrow::datatypes::DataType::Dictionary(_, _)
+        )
+    });
+    Ok((idx.len(), dictionary))
 }
 
 /// 文件里**全部**列名(含标签列),顺序即物理顺序。预测绑定要用它。
@@ -843,13 +860,19 @@ pub(crate) fn open_many_observed<'a>(
         feature_names.len(),
         feature_names.len(),
     );
-    let bins_plan = crate::source::parquet_pipeline_threads(
-        nthread,
-        reader_tasks,
-        batches_per_task,
-        feature_names.len().div_ceil(cols_per_block.max(1)),
-        feature_names.len(),
-    );
+    // The known-row writer can split a physical block into independent
+    // columns. Precomputed or weighted cuts still use the block writer.
+    let bins_plan = if cuts.is_none() && targets.weight.is_none() {
+        cuts_plan
+    } else {
+        crate::source::parquet_pipeline_threads(
+            nthread,
+            reader_tasks,
+            batches_per_task,
+            feature_names.len().div_ceil(cols_per_block.max(1)),
+            feature_names.len(),
+        )
+    };
     drop(metadata_profile);
     if cuts.is_none() {
         observe("cuts", cuts_plan.0, cuts_plan.1);
@@ -4431,6 +4454,8 @@ mod tests {
             &[(&["d", "c", "a"], &[Some(2), Some(0), Some(1)])],
         );
 
+        assert_eq!(peek_feature_layout(&a, "target").unwrap(), (1, true));
+        assert_eq!(peek_feature_layout(&a, "c").unwrap(), (1, false));
         let (lazy, _) = ParquetBlockSource::open(&a, "target", 16, 1).unwrap();
         let t = lazy.cuts().categories().expect("named categories").clone();
         assert_eq!(

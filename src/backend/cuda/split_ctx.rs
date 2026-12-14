@@ -37,9 +37,21 @@ fn write_split_input(inputs: &mut [i64], node: usize, sum: GradPairFixed, metada
     }
 }
 
+// Bounds belong to the allocation, independent of the parent generation.
+// A shorter batch reads only its prefix. Compare bits to preserve signed zero.
+fn bounds_resident(uploaded: &[f32], requested: &[f32]) -> bool {
+    uploaded.len() >= requested.len()
+        && uploaded
+            .iter()
+            .zip(requested)
+            .all(|(a, b)| a.to_bits() == b.to_bits())
+}
+
 pub(super) struct ResidentSplitBuffers {
     previous: CudaSlice<i64>,
     next: CudaSlice<i64>,
+    rotate_work: bool,
+    packed: Option<crate::gpu_mem_plan::work::PackedParents>,
     candidates: CudaSlice<u8>,
     packets: CudaSlice<u8>,
     /// Pinned host mirror of `packets`: the last window of a level is copied
@@ -55,6 +67,7 @@ pub(super) struct ResidentSplitBuffers {
     /// 单调约束:每节点 `[lower, upper]`(和 `sums` 同序),每个块内特征的方向。
     /// 只在有约束时上传和读取。
     bounds: CudaSlice<f32>,
+    uploaded_bounds: Vec<f32>,
     monotone: CudaSlice<i32>,
     /// Categorical path (allocated only when the data has categorical
     /// features): per block-local feature `0` = ordered, else `1 + ordinal`
@@ -106,11 +119,14 @@ pub(super) struct ResidentSplitBuffers {
 }
 
 impl ResidentSplitBuffers {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         stream: &Arc<CudaStream>,
         bins: usize,
         feats: usize,
         cap: usize,
+        rotate_work: bool,
+        packed: Option<crate::gpu_mem_plan::work::PackedParents>,
         categorical: bool,
         node_masks: bool,
         shape: &crate::gpu_mem_plan::GpuBlockShape,
@@ -137,9 +153,15 @@ impl ResidentSplitBuffers {
         // SAFETY: the pinned bytes are only read after a D2H has written them
         // (`collect_split_packets` waits for the copy's event first).
         let packets_host = unsafe { stream.context().alloc_pinned::<u8>(packet_bytes.max(1)) }?;
+        let words = packed.map_or_else(|| (bins * 2 * cap).max(1), |p| p.words);
+        let parents = packed.map_or(cap, |p| p.nodes);
         Ok(Self {
-            previous: stream.alloc_zeros::<i64>((bins * 2 * cap).max(1))?,
-            next: stream.alloc_zeros::<i64>((bins * 2 * cap).max(1))?,
+            previous: stream.alloc_zeros::<i64>(words)?,
+            // The kernel ABI still takes a distinct next pointer. Every
+            // destination is disabled when the working allocation rotates.
+            next: stream.alloc_zeros::<i64>(if rotate_work { 1 } else { words })?,
+            rotate_work,
+            packed,
             candidates: stream.alloc_zeros::<u8>((feats * cap * 64).max(1))?,
             packets: stream.alloc_zeros::<u8>(packet_bytes)?,
             packets_host,
@@ -148,6 +170,7 @@ impl ResidentSplitBuffers {
             feats: stream.alloc_zeros::<u32>(feats.max(1))?,
             enabled: stream.alloc_zeros::<u32>(feats.max(1))?,
             bounds: stream.alloc_zeros::<f32>(cap * 2)?,
+            uploaded_bounds: Vec::with_capacity(cap * 2),
             monotone: stream.alloc_zeros::<i32>(feats.max(1))?,
             cat_info: stream.alloc_zeros::<u32>(if categorical { feats.max(1) } else { 1 })?,
             cat_sets: stream.alloc_zeros::<u32>(if categorical {
@@ -176,9 +199,11 @@ impl ResidentSplitBuffers {
             wide_cat_capacity,
             wide_cat_words: Vec::new(),
             stride: bins,
-            capacity: cap,
-            previous_ids: Vec::with_capacity(cap),
-            next_ids: Vec::with_capacity(cap),
+            // Zero bins denotes a score-only streaming lease. A zero
+            // capacity prevents both parent accesses and cache stores.
+            capacity: if bins == 0 { 0 } else { parents },
+            previous_ids: Vec::with_capacity(parents),
+            next_ids: Vec::with_capacity(parents),
             depth: None,
             layout: Vec::new(),
             features_ready: false,
@@ -197,13 +222,22 @@ pub(crate) struct GpuSplitGroup {
 }
 pub(crate) type GpuSplitResult = (usize, Option<SplitCandidate>, Option<Vec<GradPairFixed>>);
 
+/// Only depthwise training can regenerate both children from row spans.
+/// Ranks are indexed by logical node, independent of batch and work slots.
+#[derive(Clone, Copy)]
+pub(crate) enum SplitRetention<'a> {
+    Last,
+    HostFallback,
+    Device(&'a [usize]),
+}
+
 /// A level whose last packet window is queued but not yet collected
 /// ([`GpuBlockSession::split_cached_submit`]).
 pub(crate) struct GpuSplitLevel {
     pending: Vec<PendingSplitBatch>,
     packet_nodes: usize,
     results: Vec<GpuSplitResult>,
-    keep_next: bool,
+    download_spills: bool,
 }
 
 struct PendingSplitBatch {
@@ -221,6 +255,7 @@ impl GpuBlockSession<'_> {
         let slot = self.slot.as_mut().expect("histogram slot lease missing");
         let super::GpuHistBuffers {
             split_cache,
+            stream,
             offsets_host,
             ..
         } = &mut **slot;
@@ -230,14 +265,16 @@ impl GpuBlockSession<'_> {
         // A block holding a feature wider than one CTA of bins (a 16-bit
         // block: max_bin > 255 or more than 254 categories) runs the tiled
         // wide kernels; they are loaded whenever a 16-bit block exists.
-        let wide = offsets_host
-            .windows(2)
-            .any(|w| w[1] - w[0] > SPLIT_KERNEL_MAX_BINS);
+        let wide = cache.packed.is_some()
+            || offsets_host
+                .windows(2)
+                .any(|w| w[1] - w[0] > SPLIT_KERNEL_MAX_BINS);
         anyhow::ensure!(
             !wide || has_wide_split,
             "GPU split cache: wide split kernels missing for a 16-bit block"
         );
-        if depth == 0 {
+        // A streaming slot may refer to a different block on every lease.
+        if depth == 0 || cache.capacity == 0 {
             cache.previous_ids.clear();
             cache.layout.clone_from(offsets_host);
             cache.features_ready = false;
@@ -252,6 +289,17 @@ impl GpuBlockSession<'_> {
                 cache.layout == *offsets_host,
                 "GPU split cache layout changed within a tree"
             );
+        }
+        if let Some(plan) = cache.packed {
+            anyhow::ensure!(
+                self.n_feats <= plan.cols && self.n_hist <= cache.stride,
+                "packed parent layout exceeds sampled block bound"
+            );
+            // The directory is written for every retained bin group. Only the
+            // allocation cursors need clearing, once for the entire level.
+            if depth < plan.last_depth {
+                stream.memset_zeros(&mut cache.next.slice_mut(..plan.cols.div_ceil(2)))?;
+            }
         }
         cache.next_ids.clear();
         // A copy queued by an abandoned level must never stand in for a new one.
@@ -339,20 +387,24 @@ impl GpuBlockSession<'_> {
     }
 
     pub(crate) fn finish_split_level(&mut self, depth: u32) {
-        if let Some(cache) = self
-            .slot
-            .as_mut()
-            .and_then(|slot| slot.split_cache.as_mut())
-        {
-            std::mem::swap(&mut cache.previous, &mut cache.next);
+        let Some(slot) = self.slot.as_deref_mut() else {
+            return;
+        };
+        if let Some(cache) = slot.split_cache.as_mut() {
+            if cache.rotate_work {
+                // Both children are complete in work, in compact work-slot
+                // order. Swap ownership only after collecting the level.
+                std::mem::swap(&mut cache.previous, &mut slot.hist_out);
+            } else {
+                std::mem::swap(&mut cache.previous, &mut cache.next);
+            }
             std::mem::swap(&mut cache.previous_ids, &mut cache.next_ids);
             cache.depth = Some(depth);
         }
     }
 
-    /// Build only small children, subtract cached parents on device, and return
-    /// compact winners. Uncached histograms are downloaded only if another
-    /// level can consume them; this is the exact bounded-capacity fallback.
+    /// Return compact winners. A parent miss is handled by two independent
+    /// scans in depthwise training. Other callers can request host copies.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn split_cached_batch(
         &mut self,
@@ -363,7 +415,7 @@ impl GpuBlockSession<'_> {
         node_enabled: Option<&dyn Fn(usize, FeatId) -> bool>,
         q: &GradQuantizer,
         p: &TrainParams,
-        keep_next: bool,
+        retention: SplitRetention<'_>,
     ) -> Result<Vec<GpuSplitResult>> {
         let level = self.split_cached_submit(
             groups,
@@ -373,7 +425,7 @@ impl GpuBlockSession<'_> {
             node_enabled,
             q,
             p,
-            keep_next,
+            retention,
         )?;
         self.split_cached_finish(level)
     }
@@ -393,14 +445,18 @@ impl GpuBlockSession<'_> {
         node_enabled: Option<&dyn Fn(usize, FeatId) -> bool>,
         q: &GradQuantizer,
         p: &TrainParams,
-        keep_next: bool,
+        retention: SplitRetention<'_>,
     ) -> Result<GpuSplitLevel> {
+        let keep_next = !matches!(retention, SplitRetention::Last);
+        let download_spills = matches!(retention, SplitRetention::HostFallback);
         let cap = self.ctx.hist_nodes_per_batch;
         let mut pending = Vec::with_capacity(SPLIT_PACKET_WINDOW_BATCHES);
         let mut packet_nodes = 0;
         let mut results = Vec::new();
         let groups_per_batch = if self.ctx.has_symmetric_split() {
             groups.len().max(1)
+        } else if groups.iter().all(|group| group.large.is_none()) {
+            cap
         } else {
             (cap / 2).max(1)
         };
@@ -414,14 +470,20 @@ impl GpuBlockSession<'_> {
                 .as_ref()
                 .and_then(|s| s.split_cache.as_ref())
                 .context("resident split cache unavailable")?;
-            let spills = keep_next && cache.next_ids.len() + nodes > cache.capacity;
+            anyhow::ensure!(
+                !cache.rotate_work
+                    || !keep_next
+                    || (groups.len() <= groups_per_batch && cache.next_ids.is_empty()),
+                "a retained rotating histogram must fit one batch"
+            );
+            let spills = download_spills && cache.next_ids.len() + nodes > cache.capacity;
             // An uncached histogram lives in reusable hist_out: collect before
             // another producer can overwrite it. Cached winners need only packets.
             // A full packet window is drained only when another batch needs
             // its slots, so a level that exactly fills the window stays queued
             // for `split_cached_finish`.
             if !pending.is_empty() && (spills || pending.len() == SPLIT_PACKET_WINDOW_BATCHES) {
-                results.extend(self.collect_split_packets(&pending, packet_nodes, keep_next)?);
+                results.extend(self.collect_split_packets(&pending, packet_nodes, download_spills)?);
                 pending.clear();
                 packet_nodes = 0;
             }
@@ -433,12 +495,12 @@ impl GpuBlockSession<'_> {
                 node_enabled,
                 q,
                 p,
-                keep_next,
+                retention,
                 packet_nodes,
             )?);
             packet_nodes += nodes;
             if spills {
-                results.extend(self.collect_split_packets(&pending, packet_nodes, keep_next)?);
+                results.extend(self.collect_split_packets(&pending, packet_nodes, download_spills)?);
                 pending.clear();
                 packet_nodes = 0;
             }
@@ -450,7 +512,7 @@ impl GpuBlockSession<'_> {
             pending,
             packet_nodes,
             results,
-            keep_next,
+            download_spills,
         })
     }
 
@@ -491,10 +553,10 @@ impl GpuBlockSession<'_> {
             pending,
             packet_nodes,
             mut results,
-            keep_next,
+            download_spills,
         } = level;
         if !pending.is_empty() {
-            results.extend(self.collect_split_packets(&pending, packet_nodes, keep_next)?);
+            results.extend(self.collect_split_packets(&pending, packet_nodes, download_spills)?);
         }
         Ok(results)
     }
@@ -509,7 +571,7 @@ impl GpuBlockSession<'_> {
         node_enabled: Option<&dyn Fn(usize, FeatId) -> bool>,
         q: &GradQuantizer,
         p: &TrainParams,
-        keep_next: bool,
+        retention: SplitRetention<'_>,
         packet_offset: usize,
     ) -> Result<PendingSplitBatch> {
         anyhow::ensure!(!groups.is_empty(), "empty GPU split batch");
@@ -562,8 +624,9 @@ impl GpuBlockSession<'_> {
         let cache = split_cache
             .as_mut()
             .context("resident split cache unavailable")?;
+        let keep_next = !matches!(retention, SplitRetention::Last);
         let mut split_inputs = vec![0i64; nodes * 4];
-        let mut bounds = Vec::with_capacity(nodes * 2);
+        let mut bounds = [0.0; MAX_HIST_NODES_PER_BATCH * 2];
         let mut indices = vec![0; nodes];
         let mut working_slots = vec![0; nodes];
         let mut cached = vec![false; nodes];
@@ -581,8 +644,17 @@ impl GpuBlockSession<'_> {
                               sum: GradPairFixed,
                               node_bounds: crate::split::NodeBounds,
                               parent: u32| {
-                let destination = if keep_next && cache.next_ids.len() < cache.capacity {
-                    let dest = cache.next_ids.len();
+                let retain = match retention {
+                    SplitRetention::Last => false,
+                    SplitRetention::HostFallback => true,
+                    SplitRetention::Device(rank) => rank[index] < cache.capacity,
+                };
+                let destination = if retain && cache.next_ids.len() < cache.capacity {
+                    let dest = if cache.rotate_work {
+                        work
+                    } else {
+                        cache.next_ids.len()
+                    };
                     cache.next_ids.push((index, dest));
                     dest as u32
                 } else {
@@ -595,9 +667,19 @@ impl GpuBlockSession<'_> {
                     &mut split_inputs,
                     position,
                     sum,
-                    [work as u32, small_slot as u32, parent, destination],
+                    [
+                        work as u32,
+                        small_slot as u32,
+                        parent,
+                        if cache.rotate_work {
+                            u32::MAX
+                        } else {
+                            destination
+                        },
+                    ],
                 );
-                bounds.extend_from_slice(&[node_bounds.lower, node_bounds.upper]);
+                bounds[appended * 2] = node_bounds.lower;
+                bounds[appended * 2 + 1] = node_bounds.upper;
                 indices[position] = index;
                 working_slots[position] = work;
                 cached[position] = destination != u32::MAX;
@@ -725,8 +807,15 @@ impl GpuBlockSession<'_> {
                 SPLIT_SCORE_LEGACY
             }
         };
-        if !symmetric && split_score_mode == SPLIT_SCORE_GIVEN_BOUNDED {
-            stream.memcpy_htod(&bounds, &mut cache.bounds.slice_mut(..bounds.len()))?;
+        let bounds = &bounds[..nodes * 2];
+        if !symmetric
+            && split_score_mode == SPLIT_SCORE_GIVEN_BOUNDED
+            && !bounds_resident(&cache.uploaded_bounds, bounds)
+        {
+            // Invalidate before enqueue so a failed copy cannot leave a stale hit.
+            cache.uploaded_bounds.clear();
+            stream.memcpy_htod(bounds, &mut cache.bounds.slice_mut(..bounds.len()))?;
+            cache.uploaded_bounds.extend_from_slice(bounds);
             self.timing.split_metadata_h2d_calls += 1;
             self.timing.split_metadata_h2d_bytes += (bounds.len() * 4) as u64;
         }
@@ -761,7 +850,13 @@ impl GpuBlockSession<'_> {
         }
         let features = self.n_feats as u32;
         let stride = self.n_hist as u32;
-        let cache_stride = cache.stride as u32;
+        let cache_stride = if let Some(plan) = cache.packed {
+            plan.payload
+        } else if cache.rotate_work {
+            stride
+        } else {
+            cache.stride as u32
+        };
         let ig = 1.0 / q.grad_scale();
         let ih = 1.0 / q.hess_scale();
         if self.ctx.timing {
@@ -821,7 +916,7 @@ impl GpuBlockSession<'_> {
             unsafe {
                 launch.launch(LaunchConfig {
                     grid_dim: (features, 1, 1),
-                    block_dim: (256, 1, 1),
+                    block_dim: (crate::gpu_mem_plan::SPLIT_CTA_THREADS, 1, 1),
                     shared_mem_bytes: 0,
                 })
             }?;
@@ -850,7 +945,7 @@ impl GpuBlockSession<'_> {
             unsafe {
                 launch.launch(LaunchConfig {
                     grid_dim: (1, 1, 1),
-                    block_dim: (256, 1, 1),
+                    block_dim: (crate::gpu_mem_plan::SPLIT_CTA_THREADS, 1, 1),
                     shared_mem_bytes: 0,
                 })
             }?;
@@ -885,6 +980,10 @@ impl GpuBlockSession<'_> {
             } else {
                 launch.arg(&no_node_mask);
             }
+            let packed_rows = cache.packed.map_or(0, |p| p.rows);
+            if cache.packed.is_some() {
+                launch.arg(&packed_rows);
+            }
             let wide_set_words = cache.wide_set_words;
             let wide_key_elems = cache.wide_key_elems;
             if cache.cat_enabled && cache.wide {
@@ -910,7 +1009,7 @@ impl GpuBlockSession<'_> {
             unsafe {
                 launch.launch(LaunchConfig {
                     grid_dim: (features, nodes as u32, 1),
-                    block_dim: (256, 1, 1),
+                    block_dim: (crate::gpu_mem_plan::SPLIT_CTA_THREADS, 1, 1),
                     shared_mem_bytes: 0,
                 })
             }?;
@@ -977,7 +1076,7 @@ impl GpuBlockSession<'_> {
         &mut self,
         pending: &[PendingSplitBatch],
         nodes: usize,
-        keep_next: bool,
+        download_spills: bool,
     ) -> Result<Vec<GpuSplitResult>> {
         let slot = self.slot.as_mut().expect("histogram slot lease missing");
         let stream = slot.stream.clone();
@@ -995,7 +1094,7 @@ impl GpuBlockSession<'_> {
             "GPU split packet collection shape mismatch"
         );
         anyhow::ensure!(
-            !keep_next
+            !download_spills
                 || pending.len() == 1
                 || pending
                     .iter()
@@ -1072,7 +1171,7 @@ impl GpuBlockSession<'_> {
                         }
                     }),
                 });
-                let hist = if keep_next && !batch.cached[local] {
+                let hist = if download_spills && !batch.cached[local] {
                     let _fallback_phase =
                         crate::diagnostic::Phase::new(b"fb.host.packet_fallback\0");
                     let start = std::time::Instant::now();

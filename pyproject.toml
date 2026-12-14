@@ -26,6 +26,10 @@ classifiers = [
 dynamic = ["version"]
 dependencies = ["numpy>=1.21"]
 
+[project.optional-dependencies]
+# Compatibility for existing installs of ferrisboost[vulkan].
+vulkan = []
+
 [project.urls]
 Homepage = "https://mdai001.github.io/FerrisBoost/"
 Documentation = "https://mdai001.github.io/FerrisBoost/"
@@ -45,6 +49,8 @@ bindings = "pyo3"
 # Rust 只做数值内核,参数解析和 dtype 归一化放 Python 那层
 python-source = "python"
 module-name = "ferrisboost._core"
+# The Rust extension embeds the shaders. Keep the Python experiments out of distributions.
+exclude = ["python/ferrisboost/_vulkan/**", "ferrisboost/_vulkan/**"]
 # extension-module 只在打包时开:开在依赖里的话 cargo test --features python
 # 会因为 Python 符号缺失链接不过
 features = ["python", "pyo3/extension-module"]

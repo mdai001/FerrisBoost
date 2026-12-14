@@ -13,6 +13,10 @@
 //! ⚠️ **块宽是训练初始化时定一次的物理布局**,不随每棵树的采样集变化 ——
 //! 否则块的身份和性能都会依赖 RNG。`colsample` 是叠在上面的逻辑筛选层。
 
+#[cfg(any(feature = "cuda", feature = "python", test))]
+#[path = "gpu_work.rs"]
+pub(crate) mod work;
+
 /// Resident partition descriptors and segmented scratch are bounded independently
 /// of layer width. Keep allocation and planning on the same geometry.
 pub(crate) const GPU_PARTITION_THREADS: u32 = 512;
@@ -32,6 +36,15 @@ pub(crate) const CAT_SET_WORDS: usize = 8;
 pub(crate) const CAT_SET_BYTES: u64 = CAT_SET_WORDS as u64 * 4;
 /// Bytes of one split packet without a category set.
 pub(crate) const SPLIT_PACKET_BYTES: usize = 64;
+
+/// Numeric candidate and packet storage for one reusable streaming slot.
+/// No histogram generation is retained. The ABI still binds two dummy
+/// i64 buffers, five u32 category buffers and a one-byte feature mask.
+pub(crate) fn streaming_score_bytes(feats: u64, cap: u64) -> u64 {
+    let feature_bytes = feats.max(1).saturating_mul(12 + 64 * cap);
+    let batch_bytes = cap * (40 + SPLIT_PACKET_BYTES as u64 * SPLIT_PACKET_WINDOW_BATCHES as u64);
+    feature_bytes.saturating_add(batch_bytes).saturating_add(37)
+}
 
 /// Per-column bytes the categorical device split path adds to one resident slot:
 /// the categorical-ordinal word (4 B) and one category-set output per cache node.
@@ -741,26 +754,112 @@ pub fn resolve_gpu_streaming_cols_per_block(
     })
 }
 
-/// Maximum streaming block width that retains the existing two-stream choice.
-/// Preserve the existing cutoff: the accepted column-major benchmark arms
-/// used this geometry. This is not a new one-versus-two-stream speed claim.
-/// The abandoned GPU row-major training path was slower despite byte-identical
-/// models (HIGGS +12–29%, with partial Epsilon evidence pointing the same way).
-/// Transpose, staging, and synchronization cost outweighed its intended benefit;
-/// 16-bit GPU row-major was never implemented. See `internal-docs/history.md`,
-/// “Decision: remove GPU training row-major entirely” (2026-11-08).
+/// Legacy public tuning constant. Selection now prices independent transfers.
 pub const NARROW_STREAMING_MAX_FEATS: u64 = 32;
 
-/// GPU streaming 的**完整**计划:块宽 + stream 数一起解。
-///
-/// stream 数**按执行路径分派**,不是按 resident/streaming 分派:
-///
-/// Automatic stream selection keeps its existing narrow-block cutoff. Two
-/// streams are selected only when their candidate is at least as wide as the
-/// one-stream candidate and no wider than `NARROW_STREAMING_MAX_FEATS`.
-///
-/// `make_model` 按 stream 数造模型 —— stream 数进 `per_col_bytes`,
-/// 所以两档必须各算各的,不能拿一个模型套两次。
+/// One score CTA handles a single feature and node. Keep the launch and
+/// the geometry estimate in sync with SPLIT_CTA_THREADS in histogram.cu.
+#[cfg(any(feature = "cuda", test))]
+pub(crate) const SPLIT_CTA_THREADS: u32 = 256;
+
+impl GpuStreamingPlan {
+    /// Try a balanced layout with enough sampled feature CTAs to cover a
+    /// root-level wave. This is a capacity estimate, not measured occupancy.
+    /// Only widen when all physical blocks can stay resident. The opened
+    /// source is priced again using its actual widths and split buffers.
+    #[cfg(any(all(feature = "python", feature = "cuda"), test))]
+    pub(crate) fn fit_score_wave(
+        &mut self,
+        model: &StreamingMemModel,
+        features: u64,
+        feature_bytes: u64,
+        sample: f32,
+        device_threads: u64,
+    ) {
+        if self.how == Resolution::ExplicitOverride
+            || self.resident_blocks != self.physical_blocks
+            || device_threads == 0
+            || features == 0
+            || !(0.0 < sample && sample <= 1.0)
+        {
+            return;
+        }
+        let wave = device_threads / u64::from(SPLIT_CTA_THREADS);
+        if wave == 0 {
+            return;
+        }
+        let active = (features as f64 * f64::from(sample)).floor() as u64;
+        if feature_bytes == 0 {
+            return;
+        }
+        // A resident block costs a split launch and packet collection per
+        // batch. Prefer the fewest blocks that cover a wave. If its staging
+        // slot or tail padding would evict columns, price the adjacent
+        // narrower layout before falling back to the conservative plan.
+        let first = (active / wave).max(1);
+        let last = active.div_ceil(wave).max(first);
+        let budget = self.free_vram.saturating_sub(self.reserve);
+        let best = (first..=last).find_map(|blocks| {
+            let width = features
+                .div_ceil(blocks)
+                .saturating_mul(feature_bytes)
+                .min(features);
+            if width <= self.resolved_cols_per_block || width > self.max_safe_cols {
+                return None;
+            }
+            let per_block = width.div_ceil(feature_bytes);
+            let physical = features.div_ceil(per_block);
+            // Before cuts are known, one narrow feature can require its
+            // own block alongside the wide blocks. Charge both tails for
+            // admission. The opened source supplies the actual slot count.
+            let slots = if feature_bytes == 2 {
+                1 + (features - 1).div_ceil(per_block)
+            } else {
+                physical
+            };
+            let cost = model.peak_for_layout(width, self.resolved_hist_streams, slots);
+            (cost <= budget).then_some((physical, cost, width, blocks))
+        });
+        let Some((physical, cost, width, blocks)) = best else {
+            return;
+        };
+        self.target_blocks = blocks;
+        self.target_cols = width;
+        self.resolved_cols_per_block = width;
+        self.physical_blocks = physical;
+        self.resident_blocks = physical;
+        self.estimated_peak = cost;
+        self.how = Resolution::BlockCountTarget;
+    }
+}
+
+/// Price the minimum productive pipeline. A second staging slot can only
+/// overlap two different nonresident blocks. Never evict a resident block,
+/// narrow the layout or cross the reserve to add that slot.
+fn select_staging(
+    mut one: GpuStreamingPlan,
+    explicit_resident: Option<usize>,
+    make_model: &impl Fn(u64) -> StreamingMemModel,
+) -> GpuStreamingPlan {
+    let cols = one.resolved_cols_per_block;
+    let remaining = one.physical_blocks.saturating_sub(one.resident_blocks);
+    if remaining < 2 {
+        return one;
+    }
+    let model = make_model(2);
+    let budget = one.free_vram.saturating_sub(one.reserve);
+    if model.peak_for_layout(cols, 2, one.resident_blocks) > budget {
+        return one;
+    }
+    one.resolved_hist_streams = 2;
+    one.fixed_bytes = model.fixed_bytes;
+    one.per_col_bytes = model.per_col_bytes;
+    one.max_safe_cols = model.solve_cols(budget, one.max_safe_cols).unwrap_or(1);
+    fill_residency(&mut one, explicit_resident, &model);
+    one
+}
+
+/// Solve the width, residency and streaming slots together.
 pub fn resolve_gpu_streaming_plan(
     explicit_cols: Option<usize>,
     explicit_streams: Option<usize>,
@@ -770,56 +869,22 @@ pub fn resolve_gpu_streaming_plan(
     total_vram: u64,
     make_model: impl Fn(u64) -> StreamingMemModel,
 ) -> anyhow::Result<GpuStreamingPlan> {
-    // 用户显式给了 stream 数就完全尊重,规划器不参与这个决定。
-    if let Some(n) = explicit_streams {
-        let n = n.max(1) as u64;
-        let mut p = resolve_gpu_streaming_cols_per_block(
-            explicit_cols,
-            n_features,
-            free_vram,
-            total_vram,
-            make_model(n),
-        )?;
-        p.resolved_hist_streams = n;
-        fill_residency(&mut p, explicit_resident, &make_model(n));
-        return Ok(p);
-    }
-
-    // 单流那档必须能解出来 —— 解不出来说明连最小配置都放不下,直接往上抛
-    // (**规划失败必须报错,不能悄悄回退**)。
-    let one = resolve_gpu_streaming_cols_per_block(
+    let streams = explicit_streams.unwrap_or(1).max(1) as u64;
+    let model = make_model(streams);
+    let mut plan = resolve_gpu_streaming_cols_per_block(
         explicit_cols,
         n_features,
         free_vram,
         total_vram,
-        make_model(1),
+        model,
     )?;
-
-    // 双流那档放不下,或者放得下但**块宽被夹窄了**,都退回单流。
-    match resolve_gpu_streaming_cols_per_block(
-        explicit_cols,
-        n_features,
-        free_vram,
-        total_vram,
-        make_model(2),
-    ) {
-        // Preserve the established narrow-width stream choice; the clean
-        // column-major comparisons used the same two-stream choice here.
-        Ok(mut two)
-            if two.resolved_cols_per_block >= one.resolved_cols_per_block
-                && two.resolved_cols_per_block <= NARROW_STREAMING_MAX_FEATS =>
-        {
-            two.resolved_hist_streams = 2;
-            fill_residency(&mut two, explicit_resident, &make_model(2));
-            Ok(two)
-        }
-        _ => {
-            let mut one = one;
-            one.resolved_hist_streams = 1;
-            fill_residency(&mut one, explicit_resident, &make_model(1));
-            Ok(one)
-        }
-    }
+    plan.resolved_hist_streams = streams;
+    fill_residency(&mut plan, explicit_resident, &model);
+    Ok(if explicit_streams.is_some() {
+        plan
+    } else {
+        select_staging(plan, explicit_resident, &make_model)
+    })
 }
 
 /// [`resolve_gpu_streaming_plan`] for an opened source whose block width is
@@ -839,7 +904,7 @@ pub fn resolve_gpu_streaming_plan_for_blocks(
 ) -> anyhow::Result<GpuStreamingPlan> {
     let mut plan = resolve_gpu_streaming_plan(
         Some(cols),
-        explicit_streams,
+        Some(explicit_streams.unwrap_or(1)),
         explicit_resident,
         n_features,
         free_vram,
@@ -849,7 +914,11 @@ pub fn resolve_gpu_streaming_plan_for_blocks(
     plan.physical_blocks = physical_blocks.max(1);
     let model = make_model(plan.resolved_hist_streams);
     fill_residency(&mut plan, explicit_resident, &model);
-    Ok(plan)
+    Ok(if explicit_streams.is_some() {
+        plan
+    } else {
+        select_staging(plan, explicit_resident, &make_model)
+    })
 }
 
 /// 几何定下来之后,**把剩余安全预算换成常驻物理块**。
@@ -1428,6 +1497,80 @@ mod resolve_tests {
         StreamingMemModel::new(10_000_000, 255, 1, 16, true, true)
     }
     const GB: u64 = 1024 * 1024 * 1024;
+
+    #[test]
+    fn independent_transfers_determine_staging() {
+        let plan = |blocks, resident, streams| {
+            resolve_gpu_streaming_plan_for_blocks(
+                64,
+                streams,
+                Some(resident),
+                128,
+                blocks,
+                8 * GB,
+                8 * GB,
+                |n| StreamingMemModel::new(16000, 1000, n, 16, true, false),
+            )
+            .unwrap()
+        };
+        assert_eq!(plan(2, 2, None).resolved_hist_streams, 1);
+        assert_eq!(plan(2, 1, None).resolved_hist_streams, 1);
+        assert_eq!(plan(4, 1, None).resolved_hist_streams, 2);
+        assert_eq!(plan(4, 1, Some(1)).resolved_hist_streams, 1);
+        assert_eq!(plan(2, 2, Some(2)).resolved_hist_streams, 2);
+        let model = |n| StreamingMemModel::new(16000, 1000, n, 16, true, false);
+        let free = default_safety_reserve(GB) + model(1).peak_for_layout(64, 1, 1);
+        let p = resolve_gpu_streaming_plan(Some(64), None, None, 512, free, GB, model).unwrap();
+        assert_eq!((p.resolved_hist_streams, p.resident_blocks), (1, 1));
+    }
+
+    #[test]
+    fn balanced_score_waves_respect_device_sampling_and_memory() {
+        let model = StreamingMemModel::new(16000, 1000, 1, 16, true, false);
+        let mut p =
+            resolve_gpu_streaming_plan(None, None, None, 2000, 8 * GB, 8 * GB, |_| model).unwrap();
+        let base = p.clone();
+        p.fit_score_wave(&model, 2000, 2, 1., 256 * 200);
+        assert_eq!((p.resolved_cols_per_block, p.physical_blocks), (400, 10));
+        p = base.clone();
+        p.fit_score_wave(&model, 2000, 2, 0.5, 256 * 200);
+        assert_eq!((p.resolved_cols_per_block, p.physical_blocks), (800, 5));
+        p = base.clone();
+        p.free_vram = p.reserve + model.peak_for_layout(400, 1, 10) - 1;
+        p.fit_score_wave(&model, 2000, 2, 1., 256 * 200);
+        assert_eq!(p.resolved_cols_per_block, base.resolved_cols_per_block);
+        p = base.clone();
+        p.fit_score_wave(&model, 2000, 1, 1., 256 * 400);
+        assert_eq!((p.resolved_cols_per_block, p.physical_blocks), (400, 5));
+    }
+
+    #[test]
+    fn fractional_wave_prices_the_adjacent_layout_before_losing_residency() {
+        let model = StreamingMemModel::new(16000, 1000, 1, 16, true, false);
+        let base =
+            resolve_gpu_streaming_plan(None, None, None, 2000, 8 * GB, 8 * GB, |_| model).unwrap();
+        let mut p = base.clone();
+        p.fit_score_wave(&model, 2000, 2, 0.6, 256 * 180);
+        assert_eq!((p.resolved_cols_per_block, p.resident_blocks), (668, 6));
+        // One narrow column and 1999 wide ones need 7 and 8 slots,
+        // respectively. Homogeneous counts alone would underprice both.
+        assert_eq!(p.estimated_peak, model.peak_for_layout(668, 1, 7));
+        let adjacent = model.peak_for_layout(572, 1, 8);
+        assert!(adjacent < p.estimated_peak);
+        let mut q = base.clone();
+        q.free_vram = q.reserve + adjacent;
+        q.fit_score_wave(&model, 2000, 2, 0.6, 256 * 180);
+        assert_eq!((q.resolved_cols_per_block, q.resident_blocks), (572, 7));
+        assert_eq!(q.estimated_peak, adjacent);
+        let mut q = base.clone();
+        q.free_vram = q.reserve + adjacent - 1;
+        q.fit_score_wave(&model, 2000, 2, 0.6, 256 * 180);
+        assert_eq!(q.resolved_cols_per_block, base.resolved_cols_per_block);
+        let mut q = base.clone();
+        q.resident_blocks -= 1;
+        q.fit_score_wave(&model, 2000, 2, 0.6, 256 * 180);
+        assert_eq!(q.resolved_cols_per_block, base.resolved_cols_per_block);
+    }
 
     fn wide_model(streams: u64) -> StreamingMemModel {
         StreamingMemModel::new(10_000_000, 255, streams, 16, true, false)

@@ -387,7 +387,7 @@ impl Model {
         used
     }
 
-    /// 每行几个输出:多分类是 `num_class`,其余 1。
+    /// Number of outputs per row, one per class or quantile for multi-output models.
     pub fn num_outputs(&self) -> usize {
         self.class_base_margins.len().max(1)
     }

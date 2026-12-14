@@ -99,6 +99,64 @@ def test_predict_to_parquet_equals_arrays(case, tmp_path):
     np.testing.assert_array_equal(out.reshape(want.shape), want)
 
 
+def test_vulkan_file_writer_streams_in_order_and_cleans_up(tmp_path):
+    try:
+        adapters = fb.vulkan_devices()
+    except RuntimeError as error:
+        if str(error).startswith(("load Vulkan loader", "create Vulkan instance")):
+            pytest.skip("Vulkan loader or driver unavailable")
+        raise
+    # Use up to two hardware GPUs, excluding software Vulkan implementations.
+    indices = [str(d["index"]) for d in adapters if d["type"] in (1, 2)]
+    if not indices:
+        pytest.skip("No integrated or discrete Vulkan GPU available")
+    device = "vulkan:" + ",".join(reversed(indices[:2]))
+
+    # A single unregularized stump learns +/-1 exactly. Distinct offsets make
+    # every output row identifiable across file, batch and device boundaries.
+    group_rows = 1 << 20
+    split = group_rows + 17
+    rows = np.arange(split + 25003, dtype=np.float32)
+    signal = np.where(rows % 7 < 3, 1, -1).astype(np.float32)
+    offset = rows * 4
+    model = fb.train(
+        {"objective": "reg:squarederror", "base_score": 0.0, "max_depth": 1,
+         "eta": 1.0, "lambda": 0.0, "nthread": 1},
+        pa.table({"signal": signal[:256]}), label=signal[:256], num_boost_round=1, quiet=True,
+    )
+    expected = model.predict(signal[:, None], device="cpu", output_margin=True, base_margin=offset)
+    np.testing.assert_array_equal(expected, signal + offset)
+
+    parts = [str(tmp_path / f"input-{i}.parquet") for i in range(2)]
+    dest = tmp_path / "scores.parquet"
+    pq.write_table(pa.table({"signal": signal[:split], "offset": offset[:split]}),
+                   parts[0], row_group_size=65536)
+
+    def write():
+        return model.predict_to_parquet(parts, str(dest), output_margin=True,
+                                        base_margin="offset", device=device)
+
+    # Margin columns are read up front. Fail during feature decoding only after
+    # the first file has supplied a full output row group and a partial one.
+    invalid = signal[split:].copy()
+    invalid[-1] = np.finfo(np.float32).max
+    pq.write_table(pa.table({"signal": invalid, "offset": offset[split:]}), parts[1])
+    with pytest.raises(ValueError, match=r'"signal".*f32::MAX'):
+        write()
+    assert not dest.exists()
+
+    # Retry with the same model and destination after repairing only file two.
+    pq.write_table(pa.table({"signal": signal[split:], "offset": offset[split:]}), parts[1])
+    assert write() == len(rows)
+    meta = pq.read_metadata(dest)
+    assert [meta.row_group(i).num_rows for i in range(meta.num_row_groups)] == [
+        group_rows, len(rows) - group_rows
+    ]
+    result = pq.read_table(dest)
+    assert result.column_names == ["prediction"]
+    np.testing.assert_array_equal(result["prediction"].to_numpy(), expected)
+
+
 @pytest.mark.parametrize("option", ["pred_contribs", "pred_leaf", "pred_interactions"])
 def test_explanations_from_files_equal_arrays(case, option):
     kind, model, unused, parquet, csv = case

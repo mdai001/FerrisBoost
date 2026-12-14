@@ -9,6 +9,253 @@ use rayon::prelude::*;
 use crate::bins::BinCode;
 use crate::types::{GradPairFixed, RowId};
 
+/// Optional training-scoped accelerator for accumulating exact histograms.
+pub trait HistogramBackend: Send + Sync {
+    fn build(
+        &self,
+        data: crate::bins::BinSlice<'_>,
+        selected: Option<&[usize]>,
+        offsets: &[u32],
+        pairs: &[GradPairFixed],
+        targets: &mut [(&[RowId], &mut [GradPairFixed])],
+    ) -> anyhow::Result<()>;
+
+    /// Publish a fresh immutable gradient generation before parallel root work.
+    /// Return true only after reserving all selected streaming tiles.
+    fn begin_tree(
+        &self,
+        _pairs: &[GradPairFixed],
+        _stream_blocks: &[(usize, &[u32])],
+        _stream_columns: Option<usize>,
+    ) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
+    /// The backend owns all selected columns of this block for this tree.
+    fn stream_cached(&self, _block: usize, _depth: usize) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
+    /// Retain a numeric block across depthwise levels and return block-local winners.
+    /// `None` declines support at the root; after returning `Some`, implementations
+    /// are expected to handle the remaining levels using their retained state.
+    #[allow(clippy::too_many_arguments)]
+    fn level(
+        &self,
+        _block_id: usize,
+        _depth: usize,
+        _streaming: bool,
+        // Full block dimensions only. The selected payload stays column-major.
+        _cache_shape: Option<(usize, usize)>,
+        _data: Option<crate::bins::BinSlice<'_>>,
+        _selected: Option<&[usize]>,
+        _offsets: &[u32],
+        _pairs: &[GradPairFixed],
+        _rows: &[RowId],
+        _nodes: &[[u32; 4]],
+        _totals: &[GradPairFixed],
+        _inv_scales: [f64; 2],
+        _params: [f32; 3],
+    ) -> anyhow::Result<Option<Vec<Option<crate::split::SplitCandidate>>>> {
+        Ok(None)
+    }
+    /// Per-buffer storage limit and shared partition scratch per device.
+    fn resident_limits(&self, _rows: usize, _peak: usize) -> (usize, usize) {
+        (96 << 20, 0)
+    }
+    fn defer_quantization(&self, _rows: usize) -> bool {
+        false
+    }
+
+    /// Select uniform rows and derive both quantization bounds before
+    /// reducing the root. A decline leaves the input unmodified for fallback.
+    fn sample_root(
+        &self,
+        _pairs: &[crate::types::GradPair],
+        _threshold: u64,
+        _tree_key: u64,
+    ) -> anyhow::Result<Option<(crate::types::GradQuantizer, GradPairFixed, usize, usize)>> {
+        Ok(None)
+    }
+
+    /// Accept host sigmoid bits with a binary label in the sign bit.
+    fn supports_packed_logistic(&self, _rows: usize) -> bool {
+        false
+    }
+
+    fn sample_logistic_root(
+        &self,
+        _words: &[u32],
+        _threshold: u64,
+        _tree_key: u64,
+    ) -> anyhow::Result<Option<(crate::types::GradQuantizer, GradPairFixed, usize, usize)>> {
+        Ok(None)
+    }
+
+    /// Whether this fit can consume the preceding tree's margins directly.
+    fn resident_margins(&self, _first: bool, _work: usize) -> bool {
+        false
+    }
+
+    /// Initialize once with base margins (including continuation) and labels.
+    fn start_margins(&self, _pred: &[f32], _labels: &[f32], _spare: usize) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
+    fn sample_margin_root(
+        &self,
+        _rows: usize,
+        _threshold: u64,
+        _key: u64,
+    ) -> anyhow::Result<Option<(crate::types::GradQuantizer, GradPairFixed, usize, usize)>> {
+        Ok(None)
+    }
+
+    /// Recover the current margins on fallback, or discard at end of fit.
+    fn end_margins(&self, _pred: Option<&mut [f32]>) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    /// Optionally stage a stable root row list in the device partition arena.
+    /// Return the exact root and the number of rows visible to the first split.
+    fn quantize_root(
+        &self,
+        _pairs: &[crate::types::GradPair],
+        _q: &crate::types::GradQuantizer,
+    ) -> anyhow::Result<Option<(GradPairFixed, usize)>> {
+        Ok(None)
+    }
+
+    /// Keep fixed pairs on device, returning only the root and nonzero row bitmap.
+    fn quantize_pairs(
+        &self,
+        _pairs: &[crate::types::GradPair],
+        _q: &crate::types::GradQuantizer,
+    ) -> anyhow::Result<Option<(GradPairFixed, Vec<u64>)>> {
+        Ok(None)
+    }
+    /// Deferred roots must be staged in physical plan order. The source
+    /// lending each column block may release it immediately after staging.
+    fn batch_roots(&self) -> bool {
+        false
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn stage_root(
+        &self,
+        _id: usize,
+        _data: crate::bins::BinSlice<'_>,
+        _selected: Option<&[usize]>,
+        _cache: Option<(usize, usize)>,
+        _offsets: &[u32],
+        _rows: &[RowId],
+        _nodes: &[[u32; 4]],
+        _totals: &[GradPairFixed],
+        _scales: [f64; 2],
+        _params: [f32; 3],
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("backend cannot defer roots")
+    }
+
+    /// Score already resident blocks in plan order. A decline must leave
+    /// every block at its previous depth so the caller can run them singly.
+    #[allow(clippy::type_complexity)]
+    fn resident_batch(
+        &self,
+        _blocks: &[(usize, &[u32])],
+        _depth: usize,
+        _nodes: &[[u32; 4]],
+        _totals: &[GradPairFixed],
+        _inv_scales: [f64; 2],
+        _params: [f32; 3],
+    ) -> anyhow::Result<Option<Vec<Vec<Option<crate::split::SplitCandidate>>>>> {
+        Ok(None)
+    }
+
+    /// Optional fused resident path. Job word six is the parent index.
+    /// Each pair of child totals is ordered left, right. A decline leaves
+    /// the preceding level untouched, including the device row generation.
+    fn can_chain_levels(&self) -> bool {
+        false
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn partition_and_score(
+        &self,
+        _depth: usize,
+        _jobs: &[[u32; 7]],
+        _blocks: &[(usize, &[u32])],
+        _totals: &[GradPairFixed],
+    ) -> anyhow::Result<Option<(Vec<u32>, Vec<Vec<Option<crate::split::SplitCandidate>>>)>> {
+        Ok(None)
+    }
+
+    /// One batched partition per level. Each job identifies a packed block,
+    /// local feature, span, cut and missing direction. Only left counts return.
+    /// A backend may decline at the root, before any device spans are issued.
+    fn partition_level(
+        &self,
+        _depth: usize,
+        _jobs: &[[u32; 7]],
+    ) -> anyhow::Result<Option<Vec<u32>>> {
+        Ok(None)
+    }
+
+    /// Optional numeric descent after all partitions have finished. Internal
+    /// nodes store physical block, column, cut, missing-left, left and right.
+    /// A leaf starts with u32::MAX and its value bits. The packet is scratch.
+    /// Returning false leaves predictions untouched for host descent.
+    fn update_from_bins(&self, _tree: &mut [[u32; 6]], _pred: &mut [f32]) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
+    /// Opt in to applying exact-training leaf updates from retained device
+    /// row spans. When enabled, the caller keeps every training row in the
+    /// partition arena and does not run the dropped-row descent.
+    fn device_leaf_updates(&self) -> bool {
+        false
+    }
+
+    /// Add terminal values for spans in the current row-arena generation.
+    fn assign_leaf_values(
+        &self,
+        _generation: usize,
+        _leaves: &[(usize, usize, f32)],
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("backend does not support device leaf updates")
+    }
+
+    /// Add the accumulated per-tree device delta to host training predictions.
+    fn finish_leaf_updates(&self, _predictions: &mut [f32]) -> anyhow::Result<()> {
+        anyhow::bail!("backend does not support device leaf updates")
+    }
+
+    /// Score unconstrained numeric features in block-local order. Outer None
+    /// requests host scoring; Some(None) is a completed scan with no winner.
+    fn score(
+        &self,
+        _hist: &[GradPairFixed],
+        _offsets: &[u32],
+        _total: GradPairFixed,
+        _inv_scales: [f64; 2],
+        _params: [f32; 3],
+    ) -> anyhow::Result<Option<Option<crate::split::SplitCandidate>>> {
+        Ok(None)
+    }
+
+    /// Stably reorder rows and return the number sent left. None requests
+    /// host partitioning and leaves rows untouched.
+    fn partition(
+        &self,
+        _column: crate::bins::BinSlice<'_>,
+        _rows: &mut [RowId],
+        _cut: u32,
+        _missing_left: bool,
+        _cat_words: &[u32],
+    ) -> anyhow::Result<Option<usize>> {
+        Ok(None)
+    }
+}
+
 /// 一个节点在一个列块上的直方图。
 ///
 /// 布局:`bins[hist_offset(feat) + bin]`,按特征拼接。

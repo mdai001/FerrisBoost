@@ -123,3 +123,14 @@ fn write_split_input_handles_consecutive_decreasing_batches() {
         check_layout(sums, &metadata);
     }
 }
+
+#[test]
+fn split_bounds_require_an_exact_initialized_prefix() {
+    let resident = [-f32::MAX, f32::MAX, -0.0, 3.0];
+    assert!(!bounds_resident(&[], &resident));
+    assert!(bounds_resident(&resident, &resident));
+    assert!(bounds_resident(&resident, &resident[..2]));
+    assert!(!bounds_resident(&resident[..2], &resident));
+    assert!(!bounds_resident(&resident, &[-f32::MAX, 0.5]));
+    assert!(!bounds_resident(&resident, &[-f32::MAX, f32::MAX, 0.0, 3.0]));
+}

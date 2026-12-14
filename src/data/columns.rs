@@ -393,31 +393,51 @@ pub enum BinningStrategy<'a> {
 /// 详见 CLAUDE 的「CPU probe:XGB 赢在利用率」。
 ///
 /// 选法:从 `blocks = nthread` 开始,不够就往 `2×nthread`、`3×nthread` 试,
-/// 直到每块的直方图放得进 `HIST_BUDGET_BYTES`。**cache 约束优先于对齐** ——
+/// 直到每块的直方图放得进每个工作线程的缓存预算。**cache 约束优先于对齐** ——
 /// 块太宽会让直方图掉出 L2,实测 300 列一块(1.2 MB)比 16 列一块(65 KB)
 /// 连单线程都慢。
 ///
 /// 返回值恒 ≥ 1。`nthread` 传**实际会用的线程数**(0 已经解析过)。
 pub fn auto_cols_per_block(n_features: usize, nthread: usize, max_bin: usize) -> usize {
-    /// 每个列块的直方图预算。5800H 的 L2 是 512 KiB/core,留一半给
-    /// gpair tile 和流式的 bins。
-    const HIST_BUDGET_BYTES: usize = 256 * 1024;
-    let n_features = n_features.max(1);
-    let nthread = nthread.max(1);
-    let bytes_per_feature = (max_bin.max(1) + 1) * std::mem::size_of::<GradPairFixed>();
-    let cache_cap = (HIST_BUDGET_BYTES / bytes_per_feature.max(1)).max(1);
+    // Leave equal space for the gradient tile and incoming bins. If the OS
+    // exposes no data-cache geometry, retain the measured fallback.
+    static L2: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let bytes = *L2.get_or_init(|| l2_bytes().unwrap_or(512 * 1024));
+    cached_block_width(n_features, nthread, max_bin, bytes / 2)
+}
 
-    for mult in 1..=n_features {
-        let blocks = nthread.saturating_mul(mult);
-        let cols = n_features.div_ceil(blocks);
-        if cols <= cache_cap {
-            return cols.max(1);
+fn l2_bytes() -> Option<usize> {
+    let caches = std::fs::read_dir("/sys/devices/system/cpu/cpu0/cache").ok()?;
+    caches.flatten().find_map(|entry| {
+        let field = |name| std::fs::read_to_string(entry.path().join(name)).ok();
+        if field("level")?.trim() != "2" || !matches!(field("type")?.trim(), "Data" | "Unified") {
+            return None;
         }
-        if blocks >= n_features {
-            break;
-        }
-    }
-    cache_cap.min(n_features).max(1)
+        let value = field("size")?;
+        let size = value.trim();
+        let (digits, scale) = match size.as_bytes().last()? {
+            b'K' => (&size[..size.len() - 1], 1024),
+            b'M' => (&size[..size.len() - 1], 1024 * 1024),
+            _ => (size, 1),
+        };
+        digits
+            .parse::<usize>()
+            .ok()?
+            .checked_mul(scale)
+            .filter(|&n| n > 0)
+    })
+}
+
+fn cached_block_width(n_features: usize, nthread: usize, max_bin: usize, budget: usize) -> usize {
+    let n = n_features.max(1);
+    let workers = nthread.max(1).min(n);
+    let bytes = max_bin
+        .max(1)
+        .saturating_add(1)
+        .saturating_mul(std::mem::size_of::<GradPairFixed>());
+    let per_worker = (budget / bytes).max(1);
+    let waves = n.div_ceil(per_worker).div_ceil(workers);
+    n.div_ceil(workers.saturating_mul(waves))
 }
 
 pub fn partition_features(n_feats: usize, cols_per_block: usize) -> Vec<Vec<FeatId>> {
@@ -462,7 +482,21 @@ pub fn partition_features_by_width(widths: &[BinWidth], cols_per_block: usize) -
 
 #[cfg(test)]
 mod auto_block_tests {
-    use super::auto_cols_per_block;
+    use super::cached_block_width;
+
+    // Pin the legacy test profile independently of the host's L2.
+    fn auto_cols_per_block(n: usize, workers: usize, bins: usize) -> usize {
+        cached_block_width(n, workers, bins, 256 * 1024)
+    }
+
+    #[test]
+    fn histogram_capacity_tracks_cache_and_bins() {
+        assert_eq!(cached_block_width(1024, 2, 255, 128 * 1024), 32);
+        assert_eq!(cached_block_width(1024, 2, 255, 512 * 1024), 128);
+        assert_eq!(cached_block_width(1024, 2, 1023, 512 * 1024), 32);
+        assert_eq!(cached_block_width(1024, 2, usize::MAX, 0), 1);
+        assert!(super::auto_cols_per_block(1024, 2, 255) > 0);
+    }
 
     /// 目标形状:300 列 / 8 线程应当落在 8 个块(每块 38 列),
     /// 这正是实测最快的那一档(487 ms vs 默认 32 列/10 块的 535 ms)。

@@ -3739,7 +3739,7 @@ __device__ uint64_t split_select_kth(const uint32_t* wkeys, uint32_t count, uint
     return prefix;
 }
 
-template <bool CAT>
+template <bool CAT, bool PACKED = false>
 __device__ __forceinline__ void split_features_wide_body(
     SplitPair* hist, const SplitPair* previous, SplitPair* next,
     const uint32_t* offsets, const uint32_t* feats, const uint32_t* enabled,
@@ -3751,7 +3751,7 @@ __device__ __forceinline__ void split_features_wide_body(
     SplitPacket* output, const uint8_t* node_enabled,
     const uint32_t* cat_info, const uint32_t* cat_layout, uint32_t max_onehot,
     uint32_t max_threshold, uint32_t node_set_words, uint32_t node_key_elems,
-    uint32_t* wkeys_all, uint32_t* cat_out) {
+    uint32_t* wkeys_all, uint32_t* cat_out, uint32_t packed_rows = 0) {
     __shared__ SplitPair warp_totals[8];
     __shared__ unsigned long long total_words[2];
     __shared__ double parent_gain;
@@ -3793,19 +3793,57 @@ __device__ __forceinline__ void split_features_wide_body(
     // keys of a sorted categorical feature. Later passes read back only bins
     // this thread wrote, or read after a CTA barrier.
     SplitPair local{};
-    for (uint32_t i = t; i < count; i += SPLIT_CTA_THREADS) {
-        SplitPair v;
-        if (m[2] != 0xffffffffu) {
-            v = split_sub(previous[(size_t)m[2] * cache_stride + lo + i],
-                hist[(size_t)m[1] * hist_stride + lo + i]);
-            hist[out_base + i] = v;
-        } else v = hist[out_base + i];
-        if (m[3] != 0xffffffffu)
-            next[(size_t)m[3] * cache_stride + lo + i] = v;
-        local = split_add(local, v);
-        if (sorted) {
-            double g = split_value(v.grad, ig), h = split_value(v.hess, ih);
-            wkeys[i] = split_weight_key(mono_weight(g, h, lambda, alpha, mds));
+    if (PACKED) {
+        // One directory entry per warp, including entirely empty groups.
+        // Each feature has a disjoint packed_rows segment of exact pairs.
+        // All lanes execute the intrinsics even on a ragged final warp.
+        const unsigned lane = t & 31u, bit = 1u << lane;
+        const size_t dir_stride = ((size_t)hist_stride + 31) / 32 + features;
+        const size_t first = ((size_t)features + 1) / 2 + (lo >> 5) + f;
+        const size_t payload = (size_t)cache_stride + (size_t)f * packed_rows;
+        for (uint32_t base = t & ~31u; base < count; base += SPLIT_CTA_THREADS) {
+            const uint32_t i = base + lane;
+            const size_t entry = first + (base >> 5);
+            SplitPair v{};
+            if (i < count) {
+                if (m[2] != 0xffffffffu) {
+                    const uint2 rec = reinterpret_cast<const uint2*>(previous)[
+                        (size_t)m[2] * dir_stride + entry];
+                    SplitPair parent{};
+                    if (rec.x & bit)
+                        parent = previous[payload + rec.y + __popc(rec.x & (bit - 1))];
+                    v = split_sub(parent, hist[(size_t)m[1] * hist_stride + lo + i]);
+                    hist[out_base + i] = v;
+                } else v = hist[out_base + i];
+                local = split_add(local, v);
+            }
+            if (m[3] != 0xffffffffu) {
+                const unsigned mask = __ballot_sync(0xffffffffu, v.grad != 0 || v.hess != 0);
+                unsigned pos = 0;
+                if (lane == 0) {
+                    if (mask) pos = atomicAdd(reinterpret_cast<unsigned*>(next) + f, __popc(mask));
+                    reinterpret_cast<uint2*>(next)[(size_t)m[3] * dir_stride + entry] =
+                        make_uint2(mask, pos);
+                }
+                pos = __shfl_sync(0xffffffffu, pos, 0);
+                if (mask & bit) next[payload + pos + __popc(mask & (bit - 1))] = v;
+            }
+        }
+    } else {
+        for (uint32_t i = t; i < count; i += SPLIT_CTA_THREADS) {
+            SplitPair v;
+            if (m[2] != 0xffffffffu) {
+                v = split_sub(previous[(size_t)m[2] * cache_stride + lo + i],
+                    hist[(size_t)m[1] * hist_stride + lo + i]);
+                hist[out_base + i] = v;
+            } else v = hist[out_base + i];
+            if (m[3] != 0xffffffffu)
+                next[(size_t)m[3] * cache_stride + lo + i] = v;
+            local = split_add(local, v);
+            if (sorted) {
+                double g = split_value(v.grad, ig), h = split_value(v.hess, ih);
+                wkeys[i] = split_weight_key(mono_weight(g, h, lambda, alpha, mds));
+            }
         }
     }
     // Modulo-2^64 sums: exact in any order.
@@ -3974,6 +4012,20 @@ extern "C" __global__ void split_cached_features_wide(
         metadata, features, hist_stride, cache_stride, ig, ih, lambda, gamma, mcw, alpha, mds,
         bounds, monotone, has_monotone, output, node_enabled, nullptr, nullptr, 0, 0, 0, 0,
         nullptr, nullptr);
+}
+extern "C" __global__ void split_cached_features_wide_packed(
+    SplitPair* hist, const SplitPair* previous, SplitPair* next,
+    const uint32_t* offsets, const uint32_t* feats, const uint32_t* enabled,
+    const SplitPair* sums, const uint32_t* metadata, uint32_t features,
+    uint32_t hist_stride, uint32_t cache_stride,
+    double ig, double ih, float lambda, float gamma, float mcw,
+    float alpha, float mds,
+    const float* bounds, const int32_t* monotone, uint32_t has_monotone,
+    SplitPacket* output, const uint8_t* node_enabled, uint32_t packed_rows) {
+    split_features_wide_body<false, true>(hist, previous, next, offsets, feats, enabled, sums,
+        metadata, features, hist_stride, cache_stride, ig, ih, lambda, gamma, mcw, alpha, mds,
+        bounds, monotone, has_monotone, output, node_enabled, nullptr, nullptr, 0, 0, 0, 0,
+        nullptr, nullptr, packed_rows);
 }
 extern "C" __global__ void split_cached_features_wide_cat(
     SplitPair* hist, const SplitPair* previous, SplitPair* next,

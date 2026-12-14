@@ -9,6 +9,9 @@ from .sklearn import FerrisBoostRanker as FerrisBoostRanker
 
 __version__: str
 
+def list_gpus() -> list[dict[str, str | None]]: ...
+def vulkan_devices() -> list[dict[str, Any]]: ...
+
 def train(
     params: Mapping[str, Any],
     data: Any,
@@ -53,8 +56,8 @@ def train(
     or XGBoost model JSON, or an xgboost.Booster. Training starts from that
     model's prediction on the new training data and on every validation set,
     keeps its base_score and objective (params["objective"] defaults to the
-    model's), and appends num_boost_round NEW trees; the returned model holds
-    all of them. The objective, num_class, feature count, feature names (data
+    model's), and runs up to num_boost_round additional boosting rounds.
+    The returned model includes the existing trees and the new trees. The objective, num_class, feature count, feature names (data
     with names is bound to the model's names) and categorical feature types
     must agree with the model or ValueError is raised. Bin boundaries are
     sketched afresh from the new data, which is safe because the existing
@@ -74,10 +77,13 @@ def train(
     (data, label, weight, name); file evals are (path, name) and reuse the
     training label and weight columns.
 
-    params["objective"] is one of binary:logistic, reg:squarederror,
-    count:poisson, reg:gamma, reg:tweedie, reg:pseudohubererror,
-    reg:quantileerror, multi:softprob, multi:softmax, rank:ndcg, rank:pairwise,
-    rank:map. Multiclass objectives require
+    Built-in objectives include binary:logistic, binary:logitraw, binary:hinge,
+    reg:logistic, reg:squarederror, reg:squaredlogerror, reg:absoluteerror,
+    reg:expectileerror, reg:gamma, reg:tweedie, reg:pseudohubererror,
+    reg:quantileerror, count:poisson, multi:softprob, multi:softmax,
+    rank:ndcg, rank:pairwise, rank:map, survival:cox and survival:aft.
+    For reg:expectileerror, supply expectile_alpha on every fit, including
+    continuation. Multiclass objectives require
     params["num_class"] (>= 2) and integer labels in [0, num_class); each
     round builds num_class trees. Objective-specific parameters:
     tweedie_variance_power (default 1.5, in [1, 2)), huber_slope (default 1,
@@ -90,11 +96,12 @@ def train(
     When params["base_score"] is unset it is estimated from the training
     labels, as in XGBoost 2.0+; an explicit value is used as given.
 
-    params["eval_metric"] takes a metric name or list of names: rmse, mae,
+    params["eval_metric"] takes a metric name or list of names, such as
+    rmse, mae, rmsle, expectile, cox-nloglik, aft-nloglik, interval-regression-accuracy,
     mape, mphe, logloss, error, error@t, auc, aucpr, poisson-nloglik,
     gamma-nloglik, gamma-deviance, tweedie-nloglik@rho, quantile, mlogloss, merror.
     Multiclass objectives accept only mlogloss and merror; the ranking
-    objectives accept ndcg, ndcg@k, ndcg@k-, map, map@k and pre@k. Without
+    objectives accept ndcg, ndcg@k, ndcg@k-, map, map@k, pre@k, auc and aucpr. Without
     eval_metric the objective picks the default metric. params["monotone_constraints"]
     takes 1 / -1 / 0 per feature as a tuple, list, "(1,-1,0)" string, or
     {feature_name: direction} dict.

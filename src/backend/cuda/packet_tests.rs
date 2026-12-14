@@ -124,7 +124,9 @@ fn expected_candidate_sampled(
     params: &TrainParams,
     sampled: Option<&[FeatId]>,
 ) -> Option<SplitCandidate> {
-    best_split_in_block(
+    // Match training's given-weight evaluation, including the f32 rounding
+    // of each side even when there are no monotone constraints.
+    crate::split::best_split_in_block_constrained(
         &cpu_histogram(bins, gpair, span),
         &[0, 1, 2],
         &HIST_OFFSETS,
@@ -132,6 +134,10 @@ fn expected_candidate_sampled(
         q,
         params,
         sampled,
+        params.uses_given_weight().then_some(crate::split::Monotone {
+            constraints: &params.monotone_constraints,
+            bounds: crate::split::NodeBounds::UNBOUNDED,
+        }),
     )
 }
 
@@ -243,7 +249,16 @@ fn run_cached_feature_tie_case(sampled: Option<&[FeatId]>, expected_feature: Fea
     // session, and parent-cache seed are created for every invocation.
     session.begin_split_level(0).unwrap();
     let roots_result = session
-        .split_cached_batch(&roots, &feats, sampled, None, None, &q, &params, true)
+        .split_cached_batch(
+            &roots,
+            &feats,
+            sampled,
+            None,
+            None,
+            &q,
+            &params,
+            SplitRetention::HostFallback,
+        )
         .unwrap();
     assert_eq!(roots_result.len(), parent_spans.len());
     for (parent, span) in parent_spans.iter().copied().enumerate() {
@@ -317,7 +332,16 @@ fn run_cached_feature_tie_case(sampled: Option<&[FeatId]>, expected_feature: Fea
 
     let before = session.timing;
     let children = session
-        .split_cached_batch(&groups, &feats, sampled, None, None, &q, &params, false)
+        .split_cached_batch(
+            &groups,
+            &feats,
+            sampled,
+            None,
+            None,
+            &q,
+            &params,
+            SplitRetention::Last,
+        )
         .unwrap();
     assert_eq!(
         session.timing.split_d2h_calls - before.split_d2h_calls,
@@ -413,7 +437,16 @@ fn split_packet_window_collects_two_batches_then_tail_in_stable_order() {
         })
         .collect();
     let root_results = session
-        .split_cached_batch(&roots, &feats, None, None, None, &q, &params, true)
+        .split_cached_batch(
+            &roots,
+            &feats,
+            None,
+            None,
+            None,
+            &q,
+            &params,
+            SplitRetention::HostFallback,
+        )
         .unwrap();
     assert_eq!(root_results.len(), 3);
     session.finish_split_level(0);
@@ -467,7 +500,16 @@ fn split_packet_window_collects_two_batches_then_tail_in_stable_order() {
 
     let before_empty = session.timing;
     let empty_before = session
-        .split_cached_batch(&[], &feats, None, None, None, &q, &params, false)
+        .split_cached_batch(
+            &[],
+            &feats,
+            None,
+            None,
+            None,
+            &q,
+            &params,
+            SplitRetention::Last,
+        )
         .unwrap();
     assert!(empty_before.is_empty());
     assert_eq!(session.timing.d2h_calls, before_empty.d2h_calls);
@@ -491,7 +533,16 @@ fn split_packet_window_collects_two_batches_then_tail_in_stable_order() {
 
     let before = session.timing;
     let results = session
-        .split_cached_batch(&groups, &feats, None, None, None, &q, &params, false)
+        .split_cached_batch(
+            &groups,
+            &feats,
+            None,
+            None,
+            None,
+            &q,
+            &params,
+            SplitRetention::Last,
+        )
         .unwrap();
     assert_eq!(
         session.timing.split_d2h_calls - before.split_d2h_calls,
@@ -536,7 +587,16 @@ fn split_packet_window_collects_two_batches_then_tail_in_stable_order() {
     }
     let before_empty_after = session.timing;
     let empty_after = session
-        .split_cached_batch(&[], &feats, None, None, None, &q, &params, false)
+        .split_cached_batch(
+            &[],
+            &feats,
+            None,
+            None,
+            None,
+            &q,
+            &params,
+            SplitRetention::Last,
+        )
         .unwrap();
     assert!(empty_after.is_empty());
     assert_eq!(session.timing.d2h_calls, before_empty_after.d2h_calls);
@@ -577,7 +637,16 @@ fn split_packet_window_collects_two_batches_then_tail_in_stable_order() {
     session.begin_split_level(1).unwrap();
     let before_spill = session.timing;
     let spilled = session
-        .split_cached_batch(&groups, &feats, None, None, None, &q, &params, true)
+        .split_cached_batch(
+            &groups,
+            &feats,
+            None,
+            None,
+            None,
+            &q,
+            &params,
+            SplitRetention::HostFallback,
+        )
         .unwrap();
     assert_eq!(spilled.len(), 6);
     assert_eq!(
@@ -613,6 +682,98 @@ fn split_packet_window_collects_two_batches_then_tail_in_stable_order() {
                 &format!("fallback child {index}"),
             );
         }
+    }
+
+    // Depthwise mode admits nonconsecutive nodes across packet windows.
+    // The remaining histograms must never be copied back to the host.
+    session.begin_split_level(1).unwrap();
+    let mut rank = vec![usize::MAX; 23];
+    for (r, index) in [21, 12, 20].into_iter().enumerate() {
+        rank[index] = r;
+    }
+    let before = session.timing;
+    let ranked = session
+        .split_cached_batch(
+            &groups,
+            &feats,
+            None,
+            None,
+            None,
+            &q,
+            &params,
+            SplitRetention::Device(&rank),
+        )
+        .unwrap();
+    assert_eq!(ranked.len(), child_spans.len());
+    assert_eq!(
+        session.timing.d2h_bytes - before.d2h_bytes,
+        session.timing.split_d2h_bytes - before.split_d2h_bytes
+    );
+    for ((id, span), (actual, candidate, hist)) in child_spans.iter().zip(ranked) {
+        assert_eq!(*id, actual);
+        assert!(hist.is_none());
+        assert_candidate_eq(
+            candidate,
+            expected_candidate(&bins, &gpair, *span, &q, &params),
+            "ranked child",
+        );
+    }
+    session.finish_split_level(1);
+    session.begin_split_level(2).unwrap();
+    let mut grandchildren = Vec::new();
+    let mut spans = Vec::new();
+    for &(parent, span) in &child_spans {
+        let slot = session.cached_parent_slot(parent);
+        assert_eq!(slot.is_some(), rank[parent] < 3);
+        let first = GpuRowSpan {
+            offset: span.offset,
+            len: 7,
+        };
+        let second = GpuRowSpan {
+            offset: span.offset + 7,
+            len: 9,
+        };
+        let index = spans.len();
+        spans.extend([first, second]);
+        let bounds = crate::split::NodeBounds::UNBOUNDED;
+        grandchildren.push(GpuSplitGroup {
+            small: index,
+            span: first,
+            sum: row_sum(&gpair, first),
+            bounds,
+            large: slot.map(|slot| (index + 1, slot, row_sum(&gpair, second), bounds)),
+        });
+        if slot.is_none() {
+            grandchildren.push(GpuSplitGroup {
+                small: index + 1,
+                span: second,
+                sum: row_sum(&gpair, second),
+                bounds,
+                large: None,
+            });
+        }
+    }
+    let results = session
+        .split_cached_batch(
+            &grandchildren,
+            &feats,
+            None,
+            None,
+            None,
+            &q,
+            &params,
+            SplitRetention::Last,
+        )
+        .unwrap();
+    assert_eq!(results.len(), spans.len());
+    for (i, (id, candidate, hist)) in results.into_iter().enumerate() {
+        assert_eq!(id, i);
+        assert!(hist.is_none());
+        assert_candidate_eq(
+            candidate,
+            expected_candidate(&bins, &gpair, spans[i], &q, &params),
+            "rescanned or subtracted grandchild",
+        );
     }
 }
 
@@ -687,7 +848,16 @@ fn constrained_kernel_matches_cpu_evaluator() {
                 .collect();
             session.begin_split_level(0).unwrap();
             let got = session
-                .split_cached_batch(&groups, &feats, None, None, None, &q, &params, false)
+                .split_cached_batch(
+                    &groups,
+                    &feats,
+                    None,
+                    None,
+                    None,
+                    &q,
+                    &params,
+                    SplitRetention::Last,
+                )
                 .unwrap();
             session.finish_split_level(0);
             for (node, span) in spans.iter().copied().enumerate() {

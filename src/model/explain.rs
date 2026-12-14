@@ -641,49 +641,36 @@ impl<'a> Explainer<'a> {
         if total == 0 {
             return Ok(out);
         }
-        if workers <= 1 || n_rows == 1 {
-            self.block(kind, rows, &mut out, margin);
-            return Ok(out);
-        }
-        if pool.is_none() {
-            *pool = Some(crate::threading::prediction_pool(workers)?);
-        }
-        let chunk_rows = n_rows.div_ceil(workers.saturating_mul(4)).max(1);
-        pool.as_ref().expect("pool just built").install(|| {
-            let k = self.k;
-            out.par_chunks_mut(chunk_rows * width)
-                .zip(rows.par_chunks(chunk_rows * nf))
-                .enumerate()
-                .for_each(|(i, (o, r))| {
-                    let first = i * chunk_rows;
-                    let m = margin.map(|m| &m[first * k..(first * k + r.len() / nf * k)]);
-                    self.block(kind, r, o, m)
-                });
-        });
-        Ok(out)
-    }
-
-    /// Serial computation of one contiguous block of rows.
-    fn block(&self, kind: Kind, rows: &[f32], out: &mut [f32], margin: Option<&[f32]>) {
-        let nf = self.n_features;
-        let width = out.len() / (rows.len() / nf);
-        let mut scratch = self.scratch();
-        for (i, (feats, o)) in rows
-            .chunks_exact(nf)
-            .zip(out.chunks_exact_mut(width))
-            .enumerate()
-        {
-            // This row's bias per output group: its own start, else the intercept.
+        // One row is independent even for interactions. Let Rayon split
+        // skewed tree paths on demand and keep scratch local to each job.
+        let explain = |scratch: &mut Scratch, (i, o): (usize, &mut [f32])| {
+            let feats = &rows[i * nf..(i + 1) * nf];
             let bias = margin.map_or(self.group_bias.as_slice(), |m| {
                 &m[i * self.k..(i + 1) * self.k]
             });
             match kind {
                 Kind::Leaf => self.leaf_row(feats, o),
-                Kind::Contribs { approx: false } => self.shap_row(feats, o, &mut scratch, bias),
-                Kind::Contribs { approx: true } => self.saabas_row(feats, o, &mut scratch, bias),
-                Kind::Interactions => self.interaction_row(feats, o, &mut scratch, bias),
+                Kind::Contribs { approx: false } => self.shap_row(feats, o, scratch, bias),
+                Kind::Contribs { approx: true } => self.saabas_row(feats, o, scratch, bias),
+                Kind::Interactions => self.interaction_row(feats, o, scratch, bias),
             }
+        };
+        if workers <= 1 || n_rows == 1 {
+            let mut scratch = self.scratch();
+            for row in out.chunks_exact_mut(width).enumerate() {
+                explain(&mut scratch, row);
+            }
+            return Ok(out);
         }
+        if pool.is_none() {
+            *pool = Some(crate::threading::prediction_pool(workers)?);
+        }
+        pool.as_ref().expect("pool just built").install(|| {
+            out.par_chunks_mut(width)
+                .enumerate()
+                .for_each_init(|| self.scratch(), explain);
+        });
+        Ok(out)
     }
 
     fn leaf_row(&self, feats: &[f32], out: &mut [f32]) {

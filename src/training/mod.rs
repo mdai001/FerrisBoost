@@ -114,6 +114,11 @@ pub mod prof {
     pub static GPU_PRED_D2H_BYTES: AtomicU64 = AtomicU64::new(0);
     pub static GPU_KERNEL_CALLS: AtomicU64 = AtomicU64::new(0);
     // GPU split-cache telemetry is per-training accounting, separate from timings.
+    // Physical column bytes only. Metadata transfers have separate costs.
+    pub(crate) static GPU_REQUESTED_BYTES: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static GPU_REQUEST_HIT_BYTES: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static GPU_COLUMN_HIT_BYTES: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static GPU_COLUMN_UPLOAD_BYTES: AtomicU64 = AtomicU64::new(0);
     pub static GPU_SPLIT_CACHE_PARENT_HITS: AtomicU64 = AtomicU64::new(0);
     pub static GPU_SPLIT_CACHE_PARENT_MISSES: AtomicU64 = AtomicU64::new(0);
     pub static GPU_SPLIT_CACHE_ADMITTED_NODES: AtomicU64 = AtomicU64::new(0);
@@ -161,6 +166,10 @@ pub mod prof {
             &GPU_PRED_D2H_CALLS,
             &GPU_PRED_D2H_BYTES,
             &GPU_KERNEL_CALLS,
+            &GPU_REQUESTED_BYTES,
+            &GPU_REQUEST_HIT_BYTES,
+            &GPU_COLUMN_HIT_BYTES,
+            &GPU_COLUMN_UPLOAD_BYTES,
             &GPU_SPLIT_CACHE_PARENT_HITS,
             &GPU_SPLIT_CACHE_PARENT_MISSES,
             &GPU_SPLIT_CACHE_ADMITTED_NODES,
@@ -363,8 +372,19 @@ pub mod prof {
             "  split kernel subset{:>18.1} launches/round",
             GPU_SPLIT_KERNEL_CALLS.load(Ordering::Relaxed) as f64 / rounds as f64
         );
+        let hits = GPU_COLUMN_HIT_BYTES.load(Ordering::Relaxed);
+        let uploaded = GPU_COLUMN_UPLOAD_BYTES.load(Ordering::Relaxed);
+
         let cache_parent_hits = GPU_SPLIT_CACHE_PARENT_HITS.load(Ordering::Relaxed);
         let cache_parent_misses = GPU_SPLIT_CACHE_PARENT_MISSES.load(Ordering::Relaxed);
+        let requested = GPU_REQUESTED_BYTES.load(Ordering::Relaxed);
+        let reused = GPU_REQUEST_HIT_BYTES.load(Ordering::Relaxed);
+        if requested > 0 {
+            eprintln!("GPU_COLUMN_CACHE hit_bytes={hits} uploaded_bytes={uploaded}");
+            eprintln!(
+                "GPU_RESIDENCY backend=cuda requested_bytes={requested} hit_bytes={reused} uploaded_bytes={uploaded} parents_hit={cache_parent_hits} parents_miss={cache_parent_misses}"
+            );
+        }
         let cache_admitted_nodes = GPU_SPLIT_CACHE_ADMITTED_NODES.load(Ordering::Relaxed);
         let cache_spilled_nodes = GPU_SPLIT_CACHE_SPILLED_NODES.load(Ordering::Relaxed);
         let split_evaluated_nodes = GPU_SPLIT_EVALUATED_NODES.load(Ordering::Relaxed);
@@ -490,6 +510,104 @@ pub mod prof {
 
     pub fn enabled() -> bool {
         std::env::var("FB_PROFILE").is_ok()
+    }
+
+    // Private CPU-side timings for the Vulkan training transition.
+    static VULKAN_CPU_LEAF_NS: AtomicU64 = AtomicU64::new(0);
+    static VULKAN_CPU_LEAF_CALLS: AtomicU64 = AtomicU64::new(0);
+    static VULKAN_CPU_DROPPED_NS: AtomicU64 = AtomicU64::new(0);
+    static VULKAN_CPU_DROPPED_CALLS: AtomicU64 = AtomicU64::new(0);
+    static VULKAN_CPU_ALL_ROWS_CALLS: AtomicU64 = AtomicU64::new(0);
+    pub(super) static VULKAN_CPU_TRAVERSAL_NS: AtomicU64 = AtomicU64::new(0);
+    pub(super) static VULKAN_CPU_INCREMENT_NS: AtomicU64 = AtomicU64::new(0);
+    pub(super) static VULKAN_CPU_DETAIL_CHUNKS: AtomicU64 = AtomicU64::new(0);
+
+    fn vulkan_profile_enabled() -> bool {
+        std::env::var("FB_VULKAN_PROFILE").is_ok_and(|value| value == "1")
+    }
+
+    pub fn begin_vulkan_cpu_profile() {
+        if !vulkan_profile_enabled() {
+            return;
+        }
+        for counter in [
+            &VULKAN_CPU_LEAF_NS,
+            &VULKAN_CPU_LEAF_CALLS,
+            &VULKAN_CPU_DROPPED_NS,
+            &VULKAN_CPU_DROPPED_CALLS,
+            &VULKAN_CPU_ALL_ROWS_CALLS,
+            &VULKAN_CPU_TRAVERSAL_NS,
+            &VULKAN_CPU_INCREMENT_NS,
+            &VULKAN_CPU_DETAIL_CHUNKS,
+        ] {
+            counter.store(0, Ordering::Relaxed);
+        }
+    }
+
+    pub fn vulkan_cpu_detail_enabled() -> bool {
+        vulkan_profile_enabled()
+            && std::env::var("FB_VULKAN_CPU_DETAIL").is_ok_and(|value| value == "1")
+    }
+
+    #[derive(Clone, Copy)]
+    enum VulkanCpuProfileKind {
+        Leaf,
+        Dropped { all_rows: bool },
+    }
+
+    pub struct VulkanCpuProfileTimer(VulkanCpuProfileKind, Instant);
+    impl VulkanCpuProfileTimer {
+        pub fn leaf_updates() -> Option<Self> {
+            vulkan_profile_enabled().then(|| Self(VulkanCpuProfileKind::Leaf, Instant::now()))
+        }
+        pub fn dropped_rows(all_rows: bool) -> Option<Self> {
+            vulkan_profile_enabled()
+                .then(|| Self(VulkanCpuProfileKind::Dropped { all_rows }, Instant::now()))
+        }
+    }
+    impl Drop for VulkanCpuProfileTimer {
+        fn drop(&mut self) {
+            let ns = self.1.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+            match self.0 {
+                VulkanCpuProfileKind::Leaf => {
+                    VULKAN_CPU_LEAF_NS.fetch_add(ns, Ordering::Relaxed);
+                    VULKAN_CPU_LEAF_CALLS.fetch_add(1, Ordering::Relaxed);
+                }
+                VulkanCpuProfileKind::Dropped { all_rows } => {
+                    VULKAN_CPU_DROPPED_NS.fetch_add(ns, Ordering::Relaxed);
+                    VULKAN_CPU_DROPPED_CALLS.fetch_add(1, Ordering::Relaxed);
+                    if all_rows {
+                        VULKAN_CPU_ALL_ROWS_CALLS.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn report_vulkan_cpu() {
+        if !vulkan_profile_enabled() {
+            return;
+        }
+        eprintln!("\n=== Vulkan CPU update profile (process aggregate) ===");
+        eprintln!(
+            "per-tree leaf updates: {:.3} ms across {} calls",
+            VULKAN_CPU_LEAF_NS.load(Ordering::Relaxed) as f64 / 1e6,
+            VULKAN_CPU_LEAF_CALLS.load(Ordering::Relaxed)
+        );
+        eprintln!(
+            "apply_dropped_rows:   {:.3} ms across {} calls ({} all_rows)",
+            VULKAN_CPU_DROPPED_NS.load(Ordering::Relaxed) as f64 / 1e6,
+            VULKAN_CPU_DROPPED_CALLS.load(Ordering::Relaxed),
+            VULKAN_CPU_ALL_ROWS_CALLS.load(Ordering::Relaxed)
+        );
+        if vulkan_cpu_detail_enabled() {
+            eprintln!(
+                "apply_dropped_rows worker detail (summed worker time): traversal {:.3} ms, prediction increment {:.3} ms across {} chunks",
+                VULKAN_CPU_TRAVERSAL_NS.load(Ordering::Relaxed) as f64 / 1e6,
+                VULKAN_CPU_INCREMENT_NS.load(Ordering::Relaxed) as f64 / 1e6,
+                VULKAN_CPU_DETAIL_CHUNKS.load(Ordering::Relaxed)
+            );
+        }
     }
 
     pub struct Timer(&'static AtomicU64, Instant);
@@ -624,7 +742,150 @@ use crate::types::{
     FeatId, GradPair, GradPairFixed, GradQuantizer, GrowPolicy, Objective, RowId, TrainParams,
 };
 
+#[derive(Clone, Copy)]
+enum RoundStep {
+    Gradient = 0,
+    SampleQuant = 1,
+    Begin = 2,
+    HistScore = 3,
+    Merge = 4,
+    Partition = 5,
+    Apply = 6,
+    Finish = 7,
+}
+
+struct RoundLevelWall {
+    tree: usize,
+    depth: usize,
+    ns: [u64; 4],
+}
+
+struct RoundWall {
+    enabled: bool,
+    round: usize,
+    absolute_round: usize,
+    tree: usize,
+    ns: [u64; 8],
+    levels: Vec<RoundLevelWall>,
+}
+
+impl RoundWall {
+    fn new(round: usize, absolute_round: usize) -> Self {
+        Self {
+            enabled: std::env::var("FB_STEP_PROFILE").is_ok_and(|value| value == "1"),
+            round,
+            absolute_round,
+            tree: 0,
+            ns: [0; 8],
+            levels: Vec::new(),
+        }
+    }
+
+    fn set_tree(&mut self, tree: usize) {
+        self.tree = tree;
+    }
+
+    fn record(&mut self, step: RoundStep, elapsed: std::time::Duration) {
+        if self.enabled {
+            self.ns[step as usize] += elapsed.as_nanos().min(u64::MAX as u128) as u64;
+        }
+    }
+
+    fn timer(&mut self, step: RoundStep, depth: Option<usize>) -> Option<RoundWallTimer<'_>> {
+        if !self.enabled {
+            return None;
+        }
+        let tree = self.tree;
+        Some(RoundWallTimer {
+            profile: self,
+            step,
+            tree,
+            depth,
+            started: std::time::Instant::now(),
+        })
+    }
+
+    fn report(&self, round_wall_ns: u64) {
+        if !self.enabled {
+            return;
+        }
+        let ms = |ns: u64| ns as f64 / 1e6;
+        let levels = self
+            .levels
+            .iter()
+            .map(|level| {
+                format!(
+                    "{}:{}:{:.2}/{:.2}/{:.2}/{:.2}",
+                    level.tree,
+                    level.depth,
+                    ms(level.ns[0]),
+                    ms(level.ns[1]),
+                    ms(level.ns[2]),
+                    ms(level.ns[3])
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let profiled_ns: u64 = self.ns.iter().sum();
+        eprintln!(
+            "ROUND_STEP round={} absolute={} wall_ms={:.2} unprofiled_ms={:.2} gradient_ms={:.2} sample_quant_ms={:.2} begin_ms={:.2} hist_score_ms={:.2} merge_ms={:.2} partition_ms={:.2} apply_ms={:.2} finish_ms={:.2} levels(tree:depth:hist/merge/partition/apply_ms)=[{}] END_ROUND",
+            self.round,
+            self.absolute_round,
+            ms(round_wall_ns),
+            ms(round_wall_ns.saturating_sub(profiled_ns)),
+            ms(self.ns[RoundStep::Gradient as usize]),
+            ms(self.ns[RoundStep::SampleQuant as usize]),
+            ms(self.ns[RoundStep::Begin as usize]),
+            ms(self.ns[RoundStep::HistScore as usize]),
+            ms(self.ns[RoundStep::Merge as usize]),
+            ms(self.ns[RoundStep::Partition as usize]),
+            ms(self.ns[RoundStep::Apply as usize]),
+            ms(self.ns[RoundStep::Finish as usize]),
+            levels
+        );
+    }
+}
+
+struct RoundWallTimer<'a> {
+    profile: &'a mut RoundWall,
+    step: RoundStep,
+    tree: usize,
+    depth: Option<usize>,
+    started: std::time::Instant,
+}
+
+impl Drop for RoundWallTimer<'_> {
+    fn drop(&mut self) {
+        let ns = self.started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        self.profile.ns[self.step as usize] += ns;
+        let level_slot = match (self.depth, self.step) {
+            (Some(_), RoundStep::HistScore) => Some(0),
+            (Some(_), RoundStep::Merge) => Some(1),
+            (Some(_), RoundStep::Partition) => Some(2),
+            (Some(_), RoundStep::Apply) => Some(3),
+            _ => None,
+        };
+        if let (Some(depth), Some(slot)) = (self.depth, level_slot) {
+            let levels = &mut self.profile.levels;
+            let index = levels
+                .iter()
+                .position(|level| level.tree == self.tree && level.depth == depth)
+                .unwrap_or_else(|| {
+                    levels.push(RoundLevelWall {
+                        tree: self.tree,
+                        depth,
+                        ns: [0; 4],
+                    });
+                    levels.len() - 1
+                });
+            levels[index].ns[slot] += ns;
+        }
+    }
+}
+
 pub struct TrainConfig {
+    /// Optional exact histogram executor for host-managed tree growth.
+    pub histogram_backend: Option<Box<dyn hist::HistogramBackend>>,
     pub params: TrainParams,
     pub objective: Objective,
     /// Optional scalar derivative provider. Currently uses squared-error
@@ -680,6 +941,7 @@ impl TrainConfig {
             params,
             objective,
             custom_objective: None,
+            histogram_backend: None,
             quiet: false,
             eval_metrics: vec![crate::metrics::default_metric(objective)],
             base_score: None,
@@ -1307,6 +1569,7 @@ fn train_with_backend(
     gpu_device: Option<usize>,
     grow_policy: GrowPolicy,
 ) -> anyhow::Result<Model> {
+    prof::begin_vulkan_cpu_profile();
     crate::ensure_input!(
         grow_policy != GrowPolicy::Symmetric || comm.size() == 1,
         "grow_policy=symmetric requires a single training worker"
@@ -1727,7 +1990,96 @@ fn train_with_backend(
                 && !cuts.has_categorical();
             #[cfg(not(feature = "cuda"))]
             let symmetric_cache = false;
-            let ctx = crate::backend::cuda::GpuTrainCtx::new_with_shape(
+            #[cfg(feature = "cuda")]
+            let depthwise = if grow_policy == GrowPolicy::Depthwise
+                && num_class == 1
+                && !cuts.has_categorical()
+                && comm.size() == 1
+            {
+                // Replay the deterministic selection only for bounded plans.
+                // The largest sampled bin sum is safe for every slot and round,
+                // including continued training. Physical input stays full width.
+                let p = &cfg.params;
+                let mut bound = shape.max_hist_bins;
+                let mut columns = shape.max_block_feats;
+                if p.colsample_bytree < 1.0
+                    && p.n_rounds > 0
+                    && source.n_features().saturating_mul(p.n_rounds) <= 1_000_000
+                {
+                    let blocks = (0..source.n_blocks())
+                        .map(|b| source.block_features(b))
+                        .collect::<anyhow::Result<Vec<_>>>()?;
+                    let mut peak = 0;
+                    let mut peak_columns = 0;
+                    for round in 0..p.n_rounds {
+                        let selected = crate::colsample::sample_features_weighted(
+                            source.n_features(),
+                            p.colsample_bytree,
+                            p.seed,
+                            prior_rounds + round,
+                            feature_weights,
+                        );
+                        for (b, ids) in crate::colsample::required_blocks(&selected, &blocks) {
+                            let bins: usize = ids.iter().map(|&i| cuts.n_bins(blocks[b][i])).sum();
+                            peak = peak.max(bins);
+                            peak_columns = peak_columns.max(ids.len());
+                        }
+                        if peak >= bound && peak_columns >= columns {
+                            break;
+                        }
+                    }
+                    if peak > 0 {
+                        bound = bound.min(peak);
+                        columns = columns.min(peak_columns);
+                    }
+                }
+                // The uniform mask depends only on the row id, seed and
+                // absolute round number. Every unselected row contributes
+                // (0, 0), also in a sibling reconstructed by subtraction.
+                // Bound replay by one planned histogram allocation. Larger
+                // streams and nonuniform sampling retain the all-row bound.
+                let batch_cap = p.hist_nodes_per_batch.unwrap_or(16);
+                let replay_limit = bound.saturating_mul(batch_cap);
+                let contributing_rows = if p.gpu_split_cache
+                    && shape.has_wide()
+                    && (1usize << p.max_depth.saturating_sub(2)) > batch_cap
+                    && p.resident_blocks.unwrap_or(0) >= source.n_blocks()
+                    && p.sampling_method == crate::types::SamplingMethod::Uniform
+                    && p.gpu_math == crate::types::GpuMath::Exact
+                    && p.subsample < 1.0
+                    && n.saturating_mul(p.n_rounds) <= replay_limit
+                {
+                    let threshold = crate::subsample::threshold_for(p.subsample);
+                    (0..p.n_rounds)
+                        .map(|round| {
+                            let tree = (prior_rounds + round) as u64;
+                            (0..n)
+                                .filter(|&row| {
+                                    crate::subsample::row_selected(
+                                        row as u64, threshold, p.seed, tree,
+                                    )
+                                })
+                                .count()
+                        })
+                        .max()
+                        .unwrap_or(n)
+                } else {
+                    n
+                };
+                Some(crate::gpu_mem_plan::work::Depthwise {
+                    depth: p.max_depth,
+                    bins: bound,
+                    cols: columns,
+                    contributing_rows,
+                })
+            } else {
+                None
+            };
+            #[cfg(feature = "cuda")]
+            let create_context = crate::backend::cuda::GpuTrainCtx::new_for_training;
+            #[cfg(not(feature = "cuda"))]
+            let create_context = crate::backend::cuda::GpuTrainCtx::new_with_shape;
+            let ctx = create_context(
                 device,
                 n,
                 shape,
@@ -1773,6 +2125,8 @@ fn train_with_backend(
                     ..Default::default()
                 },
                 prof::enabled(),
+                #[cfg(feature = "cuda")]
+                depthwise,
             )?;
             #[cfg(feature = "cuda")]
             let ctx = if symmetric_cache {
@@ -1887,6 +2241,38 @@ fn train_with_backend(
 
     let mut eval_preds = EvalPredictions::new(source, evals, cfg, &[margin], !fast_math);
     let shares_training = eval_preds.shares_training();
+    // Keep the host exp and division as the exact rounding boundary.
+    // Only binary labels fit losslessly in a nonnegative sigmoid's sign bit.
+    let packed_logistic = gpu.is_none()
+        && cfg.custom_objective.is_none()
+        && matches!(
+            cfg.objective,
+            Objective::Logistic | Objective::LogisticRegression | Objective::LogisticRaw
+        )
+        && grad_weights.is_none()
+        && cfg.params.sampling_method == crate::types::SamplingMethod::Uniform
+        && cfg.params.subsample < 1.0
+        && cfg.params.device_quantize != Some(false)
+        && source.has_resident_columns()
+        && cfg.histogram_backend.as_deref().is_some_and(|b| {
+            b.defer_quantization(n) && b.supports_packed_logistic(n) && !b.device_leaf_updates()
+        })
+        && labels.iter().all(|&y| y == 0.0 || y == 1.0);
+    // A training-set metric needs fresh host margins after every tree.
+    // Independent validation has separate predictions and can still run.
+    let margin_backend = cfg.histogram_backend.as_deref().filter(|b| {
+        packed_logistic
+            && !shares_training
+            && cfg.params.n_rounds > 1
+            && b.resident_margins(true, n.saturating_mul(cfg.params.n_rounds))
+    });
+    struct MarginFit<'a>(&'a dyn hist::HistogramBackend);
+    impl Drop for MarginFit<'_> {
+        fn drop(&mut self) {
+            let _ = self.0.end_margins(None);
+        }
+    }
+    let _margin_fit = margin_backend.map(MarginFit);
     // The exact-mode delta is downloaded when the next gradient pass needs
     // it, or immediately when this round monitors the training margins.
     let mut pending_delta = false;
@@ -1926,6 +2312,9 @@ fn train_with_backend(
         // 每行只依赖同下标的输入,没有任何重结合,所以**逐位相同**。
         //
         // Training margins without a monitor are next read here.
+        let mut round_wall = RoundWall::new(round, prior_rounds + round);
+        round_wall.set_tree(0);
+        let gradient_wall = round_wall.timer(RoundStep::Gradient, None);
         let fuse = pending_delta;
         if fuse && !fast_math {
             download_training_delta(
@@ -1938,7 +2327,29 @@ fn train_with_backend(
         // gradient 和量化在 device 上一次做完。
         let exact_gradient_phase =
             (!fast_math).then(|| crate::diagnostic::Phase::new(b"fb.host.exact.gradient\0"));
-        let gpair_f32 = if custom_fast {
+        let deferred = gpu.is_none()
+            && cfg.params.device_quantize != Some(false)
+            && cfg
+                .histogram_backend
+                .as_deref()
+                .is_some_and(|backend| backend.defer_quantization(n));
+        let use_margins = deferred
+            && margin_backend.is_some_and(|b| {
+                b.resident_margins(round == 0, n.saturating_mul(cfg.params.n_rounds))
+            });
+        let packed = (deferred && packed_logistic && !use_margins).then(|| {
+            let _t = prof::Timer::new(&prof::GRAD);
+            pool.install(|| {
+                predictions
+                    .par_iter()
+                    .zip(labels.par_iter())
+                    .map(|(&m, &y)| crate::objective::sigmoid(m).to_bits() | ((y as u32) << 31))
+                    .collect::<Vec<_>>()
+            })
+        });
+        let gpair_f32 = if use_margins || packed.is_some() {
+            Vec::new()
+        } else if custom_fast {
             let _phase = crate::diagnostic::Phase::new(b"fb.host.custom.gradient\0");
             let _t = prof::Timer::new(&prof::GRAD);
             let ctx = gpu.as_ref().expect("custom fast requires a GPU context");
@@ -2109,6 +2520,7 @@ fn train_with_backend(
             })
         };
         drop(exact_gradient_phase);
+        drop(gradient_wall);
         // ⬅ **行采样在这里发生**:完整梯度已经算出来,root sum / 直方图还没开始。
         //
         // ⚠️ 改的是**工作副本**:未选中的行 gpair 置零,于是它们对直方图和
@@ -2117,6 +2529,7 @@ fn train_with_backend(
         // 采样掩码**不是**预测掩码。
         //
         // uniform 采样**不做 `1/p` 加权**(那是 gradient-based 采样才需要的)。
+        let sample_quant_wall = round_wall.timer(RoundStep::SampleQuant, None);
         let mut gpair_f32 = gpair_f32;
         let uniform_rate = prepare_row_sampling(&mut gpair_f32, cfg, key_round as u64, fast_math)?;
         let device_quant = gpu.as_ref().is_some_and(|c| c.device_quantize_enabled());
@@ -2129,7 +2542,32 @@ fn train_with_backend(
         let quantize_phase = crate::diagnostic::Phase::new(b"fb.host.quantize\0");
         // `known_root_sum`:根节点的和已经顺手求出(device 量化、或 host 转定点
         // 那一趟);`host_nonzero`:host 转定点时记下的非零行位图。
-        let (quantizer, fixed, known_root_sum, host_nonzero) = if fast_math && !custom_fast {
+        let (quantizer, fixed, known_root_sum, host_nonzero) = if deferred {
+            let mask = (uniform_rate < 1.0).then(|| {
+                (
+                    crate::subsample::threshold_for(uniform_rate),
+                    cfg.params.seed,
+                    key_round as u64,
+                )
+            });
+            (
+                TreeQuantization::Deferred {
+                    gradients: match packed {
+                        None if use_margins => DeferredGradients::Margins {
+                            labels,
+                            first: round == 0,
+                        },
+                        Some(words) => DeferredGradients::Logistic(words),
+                        None => DeferredGradients::Pairs(std::mem::take(&mut gpair_f32)),
+                    },
+                    mask,
+                    report: round == 0 && prof::enabled(),
+                },
+                Vec::new(),
+                None,
+                None,
+            )
+        } else if fast_math && !custom_fast {
             // prediction D2H、host 按行 gradient、gpair H2D —— 三项都不存在。
             // ⚠️ **不保证 CPU/GPU 逐字节相同**,这是 `gpu_math="fast"` 的定义。
             let ctx = gpu.as_ref().expect("fast_math implies a GPU context");
@@ -2154,7 +2592,7 @@ fn train_with_backend(
             };
             // delta 已经被 device kernel 吃掉,不再欠 host 一次施加。
             pending_delta = false;
-            (q, Vec::new(), Some(root), None)
+            (TreeQuantization::Ready(q), Vec::new(), Some(root), None)
         } else if device_quant {
             let ctx = gpu.as_ref().expect("device_quant implies a GPU context");
             let _t = prof::Timer::new(&prof::QUANTIZE);
@@ -2176,7 +2614,7 @@ fn train_with_backend(
                     std::sync::atomic::Ordering::Relaxed,
                 );
             }
-            (q, Vec::new(), Some(root), None)
+            (TreeQuantization::Ready(q), Vec::new(), Some(root), None)
         } else {
             pool.install(|| {
                 // 采样掩码和求 scale 的 max 合成一趟(以前是采样一趟、max 一趟)。
@@ -2207,7 +2645,12 @@ fn train_with_backend(
                 // 它本来就活过整个 build_tree,复用不抬高峰值。
                 let mut fixed = std::mem::take(&mut fixed_buf);
                 let (root, nonzero) = quantize_host(&gpair_f32, &quantizer, &mut fixed);
-                Ok::<_, anyhow::Error>((quantizer, fixed, Some(root), Some(nonzero)))
+                Ok::<_, anyhow::Error>((
+                    TreeQuantization::Ready(quantizer),
+                    fixed,
+                    Some(root),
+                    Some(nonzero),
+                ))
             })?
         };
         drop(quantize_phase);
@@ -2248,13 +2691,14 @@ fn train_with_backend(
         } else {
             None
         };
+        drop(sample_quant_wall);
         let tree = pool.install(|| {
             build_tree(
                 source,
                 &fixed,
                 known_root_sum,
                 host_nonzero,
-                &quantizer,
+                quantizer,
                 &mut predictions,
                 cfg,
                 comm,
@@ -2269,8 +2713,10 @@ fn train_with_backend(
                     key_round,
                 )
                 .map(|sampler| sampler.with_weights(feature_weights)),
+                &mut round_wall,
             )
         })?;
+        let finish_wall = round_wall.timer(RoundStep::Finish, None);
         fixed_buf = fixed;
         if let Some(ctx) = gpu.as_ref() {
             if shares_training {
@@ -2293,6 +2739,8 @@ fn train_with_backend(
             .iter_mut()
             .map(|cb| cb.after_iteration(&m))
             .fold(true, |a, b| a && b);
+        drop(finish_wall);
+        round_wall.report(round_started.elapsed().as_nanos() as u64);
         if !keep_going {
             if prof::enabled() {
                 prof::ROUND_WALL.fetch_add(
@@ -2339,6 +2787,7 @@ fn train_with_backend(
         prof::report_partition(completed_rounds);
         prof::report_gpu(completed_rounds);
     }
+    prof::report_vulkan_cpu();
     for cb in callbacks.iter_mut() {
         cb.after_training();
     }
@@ -2634,6 +3083,8 @@ fn train_multiclass_rounds(
 
     for round in 0..cfg.params.n_rounds {
         let round_started = std::time::Instant::now();
+        let mut round_wall = RoundWall::new(round, prior_rounds + round);
+        let gradient_wall = round_wall.timer(RoundStep::Gradient, None);
         if pending_last_output {
             apply_training_delta(
                 gpu.expect("pending delta requires CUDA"),
@@ -2684,7 +3135,9 @@ fn train_multiclass_rounds(
                 }
             });
         }
+        drop(gradient_wall);
         for class in 0..k_count {
+            round_wall.set_tree(class);
             let tree_index = ((prior_rounds + round) * k_count + class) as u64;
             let mut native_pairs = Vec::new();
             let gpair_f32 = if cfg.custom_objective.is_some() {
@@ -2695,6 +3148,7 @@ fn train_multiclass_rounds(
             };
             // 行采样:和单输出相同的确定性掩码,键是树序号。host 量化路径上
             // 掩码与求 scale 的 max 合成一趟(见 `mask_and_bounds`)。
+            let sample_quant_wall = round_wall.timer(RoundStep::SampleQuant, None);
             let uniform_rate = prepare_row_sampling(gpair_f32, cfg, tree_index, fast_math)?;
             let (quantizer, fixed, dev_root_sum, host_nonzero) =
                 if fast_math && cfg.custom_objective.is_none() {
@@ -2769,6 +3223,7 @@ fn train_multiclass_rounds(
             } else {
                 None
             };
+            drop(sample_quant_wall);
             // fast:GPU 建树不读写 host prediction,给空切片。
             let mut no_host_pred: [f32; 0] = [];
             let tree = pool.install(|| {
@@ -2777,7 +3232,7 @@ fn train_multiclass_rounds(
                     &fixed,
                     dev_root_sum,
                     host_nonzero,
-                    &quantizer,
+                    TreeQuantization::Ready(quantizer),
                     if fast_math {
                         &mut no_host_pred
                     } else {
@@ -2796,8 +3251,10 @@ fn train_multiclass_rounds(
                         tree_index as usize,
                     )
                     .map(|sampler| sampler.with_weights(feature_weights)),
+                    &mut round_wall,
                 )
             })?;
+            let finish_wall = round_wall.timer(RoundStep::Finish, None);
             fixed_buf = fixed;
             // fast:delta 在 device 上直接加到第 `class` 列,没有任何 D2H。
             if fast_math && multi_quantile {
@@ -2821,8 +3278,10 @@ fn train_multiclass_rounds(
                 eval_preds.update(evals, class, &tree)?;
             }
             model.trees.push(tree);
+            drop(finish_wall);
         }
 
+        let finish_wall = round_wall.timer(RoundStep::Finish, None);
         if shares_training {
             monitor.resize(n * k_count, 0.0);
             for (class, column) in class_preds.iter().enumerate() {
@@ -2837,6 +3296,8 @@ fn train_multiclass_rounds(
             .iter_mut()
             .map(|cb| cb.after_iteration(&m))
             .fold(true, |a, b| a && b);
+        drop(finish_wall);
+        round_wall.report(round_started.elapsed().as_nanos() as u64);
         if prof::enabled() {
             prof::ROUND_WALL.fetch_add(
                 round_started.elapsed().as_nanos() as u64,
@@ -3327,6 +3788,40 @@ enum BlockSplits {
     Symmetric(Option<split::LevelSplit>),
 }
 
+/// A complete resident level only needs the winners in logical node order.
+/// A missing split is a valid packet, distinct from a missing node.
+#[cfg(feature = "cuda")]
+fn resident_winners<T>(
+    count: usize,
+    packets: impl IntoIterator<Item = (usize, Option<T>)>,
+) -> anyhow::Result<Vec<Option<T>>> {
+    let mut by_node: Vec<_> = (0..count).map(|_| None).collect();
+    for (node, winner) in packets {
+        let slot = by_node
+            .get_mut(node)
+            .context("resident node out of range")?;
+        anyhow::ensure!(slot.is_none(), "duplicate resident node");
+        *slot = Some(winner);
+    }
+    by_node
+        .into_iter()
+        .collect::<Option<_>>()
+        .context("incomplete resident level")
+}
+
+#[cfg(all(test, feature = "cuda"))]
+#[test]
+fn resident_winners_preserve_node_order_and_empty_splits() {
+    let packets = [(2, Some(11)), (0, None), (1, Some(9))];
+    assert_eq!(
+        resident_winners(3, packets).unwrap(),
+        [None, Some(9), Some(11)]
+    );
+    assert!(resident_winners(3, packets[..2].iter().copied()).is_err());
+    assert!(resident_winners(3, [(1, None), (1, Some(1))]).is_err());
+    assert!(resident_winners(2, packets).is_err());
+}
+
 fn validate_planned_block(
     source: &dyn BlockSource,
     plan: &BlockPlan,
@@ -3354,6 +3849,85 @@ fn validate_planned_block(
     Ok(())
 }
 
+// One immutable gradient allocation per participating device, shared by
+// all resident blocks, including when a tree samples only some columns.
+fn resident_gradient_bytes(rows: usize) -> u128 {
+    rows as u128 * std::mem::size_of::<GradPairFixed>() as u128
+}
+
+fn resident_work_fits(
+    rows: usize,
+    range: usize,
+    budget: usize,
+    blocks: impl Iterator<Item = (u128, u128, usize)>,
+) -> bool {
+    let max_buffer = range as u128;
+    let mut total = resident_gradient_bytes(rows);
+    if total > max_buffer || total > budget as u128 {
+        return false;
+    }
+    for (hist, columns, features) in blocks {
+        total += hist + hist / 2 + columns;
+        if hist.max(columns) > max_buffer || total > budget as u128 || features > 65535 {
+            return false;
+        }
+    }
+    true
+}
+
+#[test]
+fn resident_work_fits_separates_storage_range_from_total_budget() {
+    // One shared 160 MiB gradient buffer plus two blocks, each with
+    // 16 + 8 MiB of histograms and 160 MiB of columns.
+    let blocks = [(16u128 << 20, 160u128 << 20, 32); 2];
+    let fits = |budget| resident_work_fits(10 << 20, 160 << 20, budget, blocks.into_iter());
+    assert!(fits(528 << 20));
+    assert!(!fits((528 << 20) - 1));
+
+    // Vary the largest individual allocation with ample aggregate space.
+    for (rows, hist, columns) in [(8, 64, 64), (4, 128, 64), (4, 64, 128)] {
+        let block = [(hist, columns, 1)];
+        let fits = |range| resident_work_fits(rows, range, 512, block.into_iter());
+        assert!(fits(128));
+        assert!(!fits(127));
+    }
+}
+
+enum DeferredGradients<'a> {
+    Margins { labels: &'a [f32], first: bool },
+    Pairs(Vec<GradPair>),
+    Logistic(Vec<u32>),
+}
+
+impl DeferredGradients<'_> {
+    fn into_pairs(self, predictions: &[f32]) -> Vec<GradPair> {
+        match self {
+            Self::Pairs(pairs) => pairs,
+            Self::Margins { labels, .. } => {
+                compute_gradients(predictions, labels, Objective::Logistic, 0.0)
+            }
+            Self::Logistic(words) => words
+                .into_par_iter()
+                .map(|word| {
+                    crate::objective::logistic_pair(
+                        f32::from_bits(word & 0x7fff_ffff),
+                        (word >> 31) as f32,
+                    )
+                })
+                .collect(),
+        }
+    }
+}
+
+enum TreeQuantization<'a> {
+    Ready(GradQuantizer),
+    Deferred {
+        gradients: DeferredGradients<'a>,
+        mask: Option<(u64, u64, u64)>,
+        report: bool,
+    },
+}
+
 fn build_tree(
     source: &dyn BlockSource,
     gpair: &[GradPairFixed],
@@ -3363,7 +3937,7 @@ fn build_tree(
     // host 转定点那一趟记下的非零行位图(见 `quantize_host`);`None` 时
     // 下面自己扫 `gpair`。
     host_nonzero: Option<NonzeroBits>,
-    q: &GradQuantizer,
+    quantization: TreeQuantization<'_>,
     predictions: &mut [f32],
     cfg: &TrainConfig,
     comm: &dyn Comm,
@@ -3375,7 +3949,9 @@ fn build_tree(
     // `colsample_bylevel` / `colsample_bynode`:只缩小 split 枚举的特征集,
     // 直方图仍按 `sampled` 建。`None` = 两者都是 1。
     nested: Option<crate::colsample::NestedSampler<'_>>,
+    round_wall: &mut RoundWall,
 ) -> anyhow::Result<Tree> {
+    let mut begin_started = round_wall.enabled.then(std::time::Instant::now);
     let p = &cfg.params;
 
     let cuts = source.cuts();
@@ -3462,9 +4038,237 @@ fn build_tree(
             .collect(),
     };
     let n_blocks = plans.len();
+    // Bound the optional Vulkan cache using column metadata alone. Do not
+    // materialize source blocks or change the selected-column read plan.
+    // Use a stable upper bound across rounds, including blocks skipped by
+    // this tree's sampling. Smaller budgets take the streaming path.
+    let mut cache_shapes = Vec::new();
+    // A block must keep both histogram generations until its last level.
+    let deferred = matches!(quantization, TreeQuantization::Deferred { .. });
+    let level_eligible = cfg.histogram_backend.is_some()
+        && gpu.is_none()
+        && comm.size() == 1
+        && grow_policy == GrowPolicy::Depthwise
+        && (1..=10).contains(&p.max_depth)
+        && p.alpha == 0.0
+        && p.max_delta_step == 0.0
+        && !p.has_monotone()
+        && !cuts.has_categorical()
+        && interactions.is_none()
+        && nested.is_none();
+    // Deeper trees use bounded streaming tiles only. Keep the full-block
+    // resident frontier and its memory model limited to eight levels.
+    let mut margin_spare = usize::MAX;
+    // An explicit or driver-derived budget caps the entire fit. Descriptor
+    // range is a separate constraint on each buffer, including shared pairs.
+    let (range, partition_bytes) = match (
+        level_eligible,
+        p.gpu_memory_budget,
+        cfg.histogram_backend.as_deref(),
+    ) {
+        (true, Some(_), Some(b)) if p.max_depth <= 8 => {
+            b.resident_limits(source.n_rows(), 1 << (p.max_depth - 1))
+        }
+        _ => (96 << 20, 0),
+    };
+    let resident_level_eligible = level_eligible
+        && p.max_depth <= 8
+        && {
+            let max_nodes = 1u128 << (p.max_depth - 1);
+            resident_work_fits(
+                source.n_rows(),
+                range,
+                p.gpu_memory_budget.unwrap_or(512 << 20),
+                plans.iter().map(|plan| {
+                    let hist = u128::from(*plan.hist_offsets.last().unwrap()) * 16 * max_nodes;
+                    let columns = source.n_rows() as u128
+                        * plan.handed_feats.len() as u128
+                        * cuts.block_width(&plan.handed_feats).bytes() as u128;
+                    (hist, columns, plan.hist_feats.len())
+                }),
+            )
+        }
+        && p.gpu_memory_budget.is_none_or(|budget| {
+            let rows = source.n_rows() as u128;
+            let peak = 1u128 << (p.max_depth - 1);
+            // The row arena and count staging are shared too. Retain
+            // the existing conservative per-block alignment allowance.
+            let mut bytes = resident_gradient_bytes(source.n_rows()) + 8 * rows + 1024;
+            if partition_bytes != 0 {
+                bytes += partition_bytes as u128 + 4096;
+            }
+            if deferred {
+                // f32 uploads, parameters, per-workgroup sums and bitmaps plus staging.
+                bytes += 8 * rows + 64 * rows.div_ceil(128) + 4 * 4096;
+            }
+            if cfg
+                .histogram_backend
+                .as_deref()
+                .is_some_and(|b| b.device_leaf_updates())
+            {
+                bytes += 4 * rows + 32 * peak + 2 * 4096;
+            }
+            for feats in &all_block_feats {
+                let columns = feats.len() as u128;
+                let bins = feats.iter().map(|&f| cuts.n_bins(f) as u128).sum::<u128>();
+                let hist = bins * 16 * peak;
+                let data = rows * columns * cuts.block_width(feats).bytes() as u128;
+                bytes += data
+                    + (2 * columns + 1) * 4
+                    + rows * 4 // block-local row metadata only
+                    + 112
+                    + peak * 32
+                    + hist
+                    + hist / 2
+                    + peak * (columns.min(512) + 1) * 64
+                    + 7 * 4096;
+                if bytes > budget as u128 || hist.max(data) > range as u128 || columns > 65535 {
+                    return false;
+                }
+                cache_shapes.push((feats.len(), bins as usize));
+            }
+            margin_spare = budget.saturating_sub(bytes as usize);
+            true
+        });
 
     let mut t = Tree::default();
     let setup_timer = prof::Timer::new(&prof::TREE_SETUP);
+    // Wait for the memory plan. Non-resident or unsupported trees must
+    // still have their host gradients for bounded streaming and fallback.
+    let mut fallback = Vec::new();
+    if deferred {
+        if let Some(started) = begin_started.take() {
+            round_wall.record(RoundStep::Begin, started.elapsed());
+        }
+    }
+    let deferred_quant_started = (deferred && round_wall.enabled).then(std::time::Instant::now);
+    let mut device_root = None;
+    let mut live_margins = false;
+    let (quantizer, gpair, known_root_sum, host_nonzero) = match quantization {
+        TreeQuantization::Ready(q) => (q, gpair, known_root_sum, host_nonzero),
+        TreeQuantization::Deferred {
+            gradients,
+            mask,
+            report,
+        } => {
+            let _timer = prof::Timer::new(&prof::QUANTIZE);
+            let rows = match &gradients {
+                DeferredGradients::Pairs(pairs) => pairs.len(),
+                DeferredGradients::Margins { labels, .. } => labels.len(),
+                DeferredGradients::Logistic(words) => words.len(),
+            };
+            let backend = cfg
+                .histogram_backend
+                .as_deref()
+                .filter(|_| resident_level_eligible);
+            let resident = backend.filter(|b| {
+                source.has_resident_columns() && !b.device_leaf_updates() && !plans.is_empty()
+            });
+            let sampled = match (resident, mask) {
+                (Some(b), Some((threshold, seed, tree))) => {
+                    let key = crate::subsample::tree_key(seed, tree);
+                    match &gradients {
+                        DeferredGradients::Pairs(pairs) => b.sample_root(pairs, threshold, key)?,
+                        DeferredGradients::Margins { labels, first } => {
+                            if plans.len() <= 2
+                                && plans.iter().all(|p| !p.compact)
+                                && (!*first
+                                    || b.start_margins(predictions, labels, margin_spare)?)
+                            {
+                                b.sample_margin_root(rows, threshold, key)?
+                            } else {
+                                None
+                            }
+                        }
+                        DeferredGradients::Logistic(words) => {
+                            b.sample_logistic_root(words, threshold, key)?
+                        }
+                    }
+                }
+                _ => None,
+            };
+            if matches!(&gradients, DeferredGradients::Margins { .. }) {
+                live_margins = sampled.is_some();
+                if !live_margins {
+                    cfg.histogram_backend
+                        .as_deref()
+                        .unwrap()
+                        .end_margins(Some(predictions))?;
+                }
+            }
+            // A declined command or scale must use the original unmasked values.
+            let mut pairs = if sampled.is_none() {
+                gradients.into_pairs(predictions)
+            } else {
+                Vec::new()
+            };
+            let input = pairs.as_mut_slice();
+            let (q, staged, kept) = if let Some((q, root, active, kept)) = sampled {
+                (q, Some((root, active)), kept)
+            } else {
+                let (g, h, kept) = {
+                    let _phase = crate::diagnostic::Phase::new(b"fb.host.exact.subsample\0");
+                    let _t = prof::Timer::new(&prof::SAMPLE);
+                    match mask {
+                        Some(key) if report => mask_upload::<true>(input, key),
+                        Some(key) => mask_upload::<false>(input, key),
+                        None => mask_and_bounds(input, None),
+                    }
+                };
+                let q = GradQuantizer::try_from_bounds(g, h, input.len())?;
+                let staged = resident
+                    .map(|b| b.quantize_root(input, &q))
+                    .transpose()?
+                    .flatten();
+                (q, staged, kept)
+            };
+            if report && mask.is_some() {
+                eprintln!(
+                    "SUBSAMPLE rate={} kept={kept}/{} ({:.1}%)",
+                    p.subsample,
+                    rows,
+                    100.0 * kept as f64 / rows.max(1) as f64
+                );
+            }
+            if let Some((root, active)) = staged {
+                anyhow::ensure!(active <= rows, "invalid device root length");
+                device_root = Some(active);
+                (q, gpair, Some(root), None)
+            } else if let Some((root, words)) = backend
+                .map(|b| b.quantize_pairs(input, &q))
+                .transpose()?
+                .flatten()
+            {
+                anyhow::ensure!(
+                    words.len() == input.len().div_ceil(64),
+                    "invalid device nonzero bitmap"
+                );
+                let chunk_counts = words
+                    .chunks(PREP_CHUNK / 64)
+                    .map(|chunk| chunk.iter().map(|word| word.count_ones() as usize).sum())
+                    .collect();
+                (
+                    q,
+                    gpair,
+                    Some(root),
+                    Some(NonzeroBits {
+                        words,
+                        chunk_counts,
+                    }),
+                )
+            } else {
+                let (root, bits) = quantize_host(input, &q, &mut fallback);
+                (q, fallback.as_slice(), Some(root), Some(bits))
+            }
+        }
+    };
+    let q = &quantizer;
+    if let Some(started) = deferred_quant_started {
+        round_wall.record(RoundStep::SampleQuant, started.elapsed());
+    }
+    if deferred {
+        begin_started = round_wall.enabled.then(std::time::Instant::now);
+    }
     let root_sum = known_root_sum.unwrap_or_else(|| hist::node_sum(gpair, None));
     let root = t.push_leaf(leaf_of(root_sum, q, p), hess_of(root_sum, q));
 
@@ -3474,8 +4278,17 @@ fn build_tree(
     // 这棵树的预测增量(采样掩码不是预测掩码),只是建完树之后沿树
     // 一次性下降,而不是随每层分区一起搬 —— 见 `apply_dropped_rows`。
     // 只在 CPU、source 的每一列都能随机访问、且确实能省下可观的行数时启用。
-    let kept_rows: Option<Vec<RowId>> = if gpu.is_none() && source.has_resident_columns() {
-        let worth = |kept: usize| kept <= gpair.len() - gpair.len() / 8;
+    let device_leaf_updates = cfg
+        .histogram_backend
+        .as_deref()
+        .is_some_and(|backend| backend.device_leaf_updates())
+        && resident_level_eligible;
+    let kept_rows: Option<Vec<RowId>> = if gpu.is_none()
+        && device_root.is_none()
+        && !device_leaf_updates
+        && source.has_resident_columns()
+    {
+        let worth = |kept: usize| kept <= source.n_rows() - source.n_rows() / 8;
         match &host_nonzero {
             // 位图已经给出个数:不划算时连行下标都不写。
             Some(bits) => worth(bits.count()).then(|| bits.rows()),
@@ -3488,6 +4301,22 @@ fn build_tree(
         None
     };
     let drop_zero_rows = kept_rows.is_some();
+    // With device rows, HostSpan carries offsets only.
+    // No host row slice is valid for descendants. Reuse exact bin descent
+    // for every prediction once the tree is complete, including early leaves.
+    let mut device_spans = device_root.is_some();
+    let mut next_batch = None;
+    // A single cached block can also consume the partition counts on
+    // device. Chaining avoids a host round trip before the next level.
+    let chain_levels = !device_leaf_updates
+        && resident_level_eligible
+        && !cache_shapes.is_empty()
+        && cfg
+            .histogram_backend
+            .as_deref()
+            .is_some_and(|b| b.can_chain_levels());
+    let mut device_generation: Option<usize> = None;
+    let mut device_leaf_rows = 0usize;
     // 每个已分裂节点的 (特征, 分区用的 bin 边界, 缺失走左):下降必须和分区
     // 用同一套比较,不经过浮点阈值往返。
     let mut split_info: Vec<DropSplit> = Vec::new();
@@ -3499,14 +4328,18 @@ fn build_tree(
     let root_rows = match gpu {
         Some(ctx) => NodeRows::Device(ctx.begin_tree_rows()?),
         None => {
-            rows_cur = match kept_rows {
-                Some(kept) => kept,
-                None => identity_rows(source.n_rows()),
-            };
-            NodeRows::Host(HostSpan {
-                start: 0,
-                len: rows_cur.len(),
-            })
+            if let Some(len) = device_root {
+                NodeRows::Host(HostSpan { start: 0, len })
+            } else {
+                rows_cur = match kept_rows {
+                    Some(kept) => kept,
+                    None => identity_rows(source.n_rows()),
+                };
+                NodeRows::Host(HostSpan {
+                    start: 0,
+                    len: rows_cur.len(),
+                })
+            }
         }
     };
     drop(setup_timer);
@@ -3527,8 +4360,42 @@ fn build_tree(
         (None, _) => Vec::new(),
     };
 
+    // All root and streaming jobs for this tree use the same quantized pairs.
+    // Plan the whole frontier before materializing any source columns. A
+    // declined plan uses ordinary streaming for every block of this tree.
+    let stream_level =
+        if let Some(backend) = cfg.histogram_backend.as_deref().filter(|_| level_eligible) {
+            let stream_blocks: Vec<_> = if level_eligible
+                && !resident_level_eligible
+                && p.gpu_memory_budget.is_some()
+                && p.max_depth >= 2
+            {
+                plans
+                    .iter()
+                    .map(|plan| (plan.physical, plan.hist_offsets.as_slice()))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            // Only immutable, full-width physical sources have stable column IDs.
+            // Compact disk blocks must continue to read just the selected columns.
+            let stream_columns = (!stream_blocks.is_empty()
+                && source.has_resident_columns()
+                && !supports_cols
+                && all_block_feats
+                    .iter()
+                    .all(|f| cuts.block_width(f).bytes() == 2))
+            .then(|| all_block_feats.iter().map(|f| f.len()).sum());
+            backend.begin_tree(gpair, &stream_blocks, stream_columns)?
+        } else {
+            false
+        };
     if grow_policy == GrowPolicy::LossGuide {
+        if let Some(started) = begin_started.take() {
+            round_wall.record(RoundStep::Begin, started.elapsed());
+        }
         lossguide::grow(
+            cfg.histogram_backend.as_deref(),
             source,
             &plans,
             gpair,
@@ -3547,6 +4414,7 @@ fn build_tree(
             drop_zero_rows,
             &mut split_info,
         )?;
+        let _finish_wall = round_wall.timer(RoundStep::Finish, None);
         if drop_zero_rows {
             apply_dropped_rows(
                 &t,
@@ -3555,6 +4423,7 @@ fn build_tree(
                 gpair,
                 host_nonzero.as_ref(),
                 predictions,
+                false,
             )?;
         }
         return Ok(t);
@@ -3661,11 +4530,36 @@ fn build_tree(
         };
 
         // 真实墙钟:整个块级并行段进出各一次。**不要**用累加计时器去推它。
+        if let Some(started) = begin_started.take() {
+            round_wall.record(RoundStep::Begin, started.elapsed());
+        }
+        let hist_score_wall = round_wall.timer(RoundStep::HistScore, Some(depth as usize));
         let _phase = prof::Timer::new(&prof::HIST_PHASE_WALL);
         let hist_phase = crate::diagnostic::Phase::new(b"fb.host.hist_phase\0");
 
         // 本层要交给 device split cache 的 (small, large) 组。两阶段提交和
         // 逐块路径共用它。
+        #[cfg(feature = "cuda")]
+        let mut cache_rank = Vec::new();
+        #[cfg(feature = "cuda")]
+        let retention = {
+            use crate::backend::cuda::SplitRetention;
+            if depth + 1 >= p.max_depth || gpu.is_none() {
+                SplitRetention::Last
+            } else if symmetric {
+                SplitRetention::HostFallback
+            } else {
+                // A hit saves the larger child's row scan. Rank once per level,
+                // preserving node and feature order on every physical block.
+                let mut ids: Vec<_> = (0..level.len()).collect();
+                ids.sort_unstable_by_key(|&i| (std::cmp::Reverse(level[i].rows.device().len), i));
+                cache_rank.resize(ids.len(), 0);
+                for (rank, i) in ids.into_iter().enumerate() {
+                    cache_rank[i] = rank;
+                }
+                SplitRetention::Device(&cache_rank)
+            }
+        };
         #[cfg(feature = "cuda")]
         let gpu_split_groups = |session: &mut crate::backend::cuda::GpuBlockSession<'_>| {
             use crate::backend::cuda::GpuSplitGroup;
@@ -3689,6 +4583,19 @@ fn build_tree(
                                 bounds: level[sibling].bounds,
                                 large: Some((i, cache_slot, ln.sum, ln.bounds)),
                             });
+                        } else if !symmetric {
+                            // No parent copy is needed. Both spans still live in the
+                            // current row arena, and each gets its own work slot.
+                            for index in [sibling, i] {
+                                let child = &level[index];
+                                groups.push(GpuSplitGroup {
+                                    small: index,
+                                    span: child.rows.device(),
+                                    sum: child.sum,
+                                    bounds: child.bounds,
+                                    large: None,
+                                });
+                            }
                         }
                     }
                 }
@@ -3749,7 +4656,7 @@ fn build_tree(
                         .then_some(&node_enabled as &dyn Fn(usize, FeatId) -> bool),
                     q,
                     p,
-                    depth + 1 < p.max_depth,
+                    retention,
                 )?;
                 submitted.push((b, session, pending));
             }
@@ -3770,6 +4677,113 @@ fn build_tree(
             }
         }
 
+        let level_inputs = || -> anyhow::Result<(
+            std::borrow::Cow<'_, [RowId]>,
+            Vec<[u32; 4]>,
+            Vec<GradPairFixed>,
+        )> {
+            let mut packed_rows = Vec::new();
+            let mut node_meta = Vec::with_capacity(level.len());
+            if depth == 0 && !device_spans && level.len() == 1 {
+                if let (NodeRows::Host(span), HistFrom::Accumulate) =
+                    (&level[0].rows, &level[0].hist_from)
+                {
+                    let rows = span.of(&rows_cur);
+                    node_meta.push([0, rows.len() as u32, u32::MAX, u32::MAX]);
+                    let totals = level.iter().map(|node| node.sum).collect();
+                    return Ok((std::borrow::Cow::Borrowed(rows), node_meta, totals));
+                }
+            }
+            for node in &level {
+                match node.hist_from {
+                    HistFrom::Accumulate => {
+                        if device_spans {
+                            let NodeRows::Host(span) = &node.rows else {
+                                anyhow::bail!("invalid resident span");
+                            };
+                            node_meta.push([
+                                span.start as u32,
+                                span.len as u32,
+                                u32::MAX,
+                                u32::MAX,
+                            ]);
+                            continue;
+                        }
+                        let node_rows = node.rows.host(&rows_cur);
+                        let start = packed_rows.len();
+                        packed_rows.extend_from_slice(node_rows);
+                        node_meta.push([start as u32, node_rows.len() as u32, u32::MAX, u32::MAX]);
+                    }
+                    HistFrom::Subtract { parent, sibling } => {
+                        node_meta.push([0, 0, parent as u32, sibling as u32]);
+                    }
+                }
+            }
+            let totals: Vec<_> = level.iter().map(|node| node.sum).collect();
+            Ok((std::borrow::Cow::Owned(packed_rows), node_meta, totals))
+        };
+        // Device spans start at root compaction or the first resident partition.
+        // Never prefetch blocks or change the source schedule for batching.
+        let mut batch = next_batch.take();
+        if depth == 0
+            && resident_level_eligible
+            && n_blocks > 1
+            && source.has_resident_columns()
+            && plans.iter().all(|p| !p.compact)
+        {
+            if let Some(backend) = cfg.histogram_backend.as_deref().filter(|b| b.batch_roots()) {
+                let (rows, nodes, totals) = level_inputs()?;
+                let scales = [q.grad_scale().recip(), q.hess_scale().recip()];
+                let params = [p.lambda, p.gamma, p.min_child_weight];
+                let mut blocks = Vec::with_capacity(n_blocks);
+                for plan in &plans {
+                    let id = plan.physical;
+                    source.with_block_ret(id, |block| -> anyhow::Result<()> {
+                        validate_planned_block(source, plan, block)?;
+                        backend.stage_root(
+                            id,
+                            block.bins(),
+                            sampled.map(|_| plan.orig_local.as_slice()),
+                            cache_shapes.get(id).copied(),
+                            &plan.hist_offsets,
+                            rows.as_ref(),
+                            &nodes,
+                            &totals,
+                            scales,
+                            params,
+                        )
+                    })??;
+                    blocks.push((id, plan.hist_offsets.as_slice()));
+                }
+                batch = backend.resident_batch(&blocks, 0, &nodes, &totals, scales, params)?;
+                anyhow::ensure!(batch.is_some(), "deferred roots were not collected");
+            }
+        }
+        if batch.is_none()
+            && device_spans
+            && depth > 0
+            && n_blocks > 1
+            && resident_level_eligible
+            && parents
+                .iter()
+                .all(|parent| parent.as_ref().is_some_and(Vec::is_empty))
+        {
+            if let Some(backend) = cfg.histogram_backend.as_deref() {
+                let (_, nodes, totals) = level_inputs()?;
+                let blocks: Vec<_> = plans
+                    .iter()
+                    .map(|plan| (plan.physical, plan.hist_offsets.as_slice()))
+                    .collect();
+                batch = backend.resident_batch(
+                    &blocks,
+                    depth as usize,
+                    &nodes,
+                    &totals,
+                    [q.grad_scale().recip(), q.hess_scale().recip()],
+                    [p.lambda, p.gamma, p.min_child_weight],
+                )?;
+            }
+        }
         let items: Vec<_> = parents.into_iter().zip(pre_split).enumerate().collect();
         #[allow(clippy::type_complexity)]
         let block_fn = |(b, (mut parent_hist, pre)): (
@@ -3777,6 +4791,23 @@ fn build_tree(
             (Option<Vec<Histogram>>, Option<PreSplit>),
         )|
          -> anyhow::Result<(Vec<Histogram>, BlockSplits)> {
+            #[cfg(feature = "cuda")]
+            if !symmetric
+                && pre.as_ref().is_some_and(|packets| {
+                    packets.len() == level.len()
+                        && packets.iter().all(|(_, _, bins)| bins.is_none())
+                })
+            {
+                // The first pass already validated and scored this block.
+                // Match the Vulkan resident path: consume its packets directly,
+                // without reacquiring the slot or counting a second cache hit.
+                let packets = pre.expect("checked resident packets");
+                let winners = resident_winners(
+                    level.len(),
+                    packets.into_iter().map(|(node, winner, _)| (node, winner)),
+                )?;
+                return Ok((Vec::new(), BlockSplits::Independent(winners)));
+            }
             #[cfg(feature = "cuda")]
             let mut pre = pre;
             #[cfg(not(feature = "cuda"))]
@@ -3787,6 +4818,7 @@ fn build_tree(
             // 物理块号、原始局部下标、offsets 全部从 plan 里显式取。
             let plan = &plans[b];
             let phys = plan.physical;
+            let resident_parent = parent_hist.as_ref().is_some_and(Vec::is_empty);
             let selected_local = match sampled {
                 Some(_) if !plan.compact => Some(plan.orig_local.as_slice()),
                 _ => None,
@@ -3798,6 +4830,68 @@ fn build_tree(
                     validate_planned_block(source, plan, block)?;
                 }
                 let width = *plan.hist_offsets.last().unwrap() as usize;
+                if (resident_level_eligible || stream_level) && (depth == 0 || resident_parent) {
+                    if let Some(backend) = cfg.histogram_backend.as_deref() {
+                        let (packed_rows, node_meta, totals) = level_inputs()?;
+                        let data = if depth == 0 || stream_level {
+                            block.map(|block| block.bins())
+                        } else {
+                            None
+                        };
+                        let candidates = backend.level(
+                            phys,
+                            depth as usize,
+                            stream_level,
+                            if stream_level
+                                && depth == 0
+                                && !plan.compact
+                                && source.has_resident_columns()
+                            {
+                                Some((all_block_feats[phys].len(), 0))
+                            } else if !stream_level
+                                && depth == 0
+                                && !plan.compact
+                                && source.has_resident_columns()
+                            {
+                                cache_shapes.get(phys).copied()
+                            } else {
+                                None
+                            },
+                            data,
+                            selected_local,
+                            &plan.hist_offsets,
+                            if depth == 0 || stream_level {
+                                gpair
+                            } else {
+                                &[]
+                            },
+                            packed_rows.as_ref(),
+                            &node_meta,
+                            &totals,
+                            [q.grad_scale().recip(), q.hess_scale().recip()],
+                            [p.lambda, p.gamma, p.min_child_weight],
+                        )?;
+                        if let Some(mut candidates) = candidates {
+                            anyhow::ensure!(
+                                candidates.len() == level.len(),
+                                "resident level returned {} packets for {} nodes",
+                                candidates.len(),
+                                level.len()
+                            );
+                            for candidate in candidates.iter_mut().flatten() {
+                                candidate.feat =
+                                    *plan.hist_feats.get(candidate.feat as usize).context(
+                                        "resident level returned a feature outside its block",
+                                    )?;
+                            }
+                            return Ok((Vec::new(), BlockSplits::Independent(candidates)));
+                        }
+                        anyhow::ensure!(
+                            !resident_parent && !stream_level,
+                            "level backend declined after accepting the plan"
+                        );
+                    }
+                }
                 // 要相减的槽位先放个空壳,缓冲在下面 subtract 那一趟才分配。
                 // 原来这里给每个槽位都分配 + 清零一个完整直方图,相减节点
                 // 那一半分配完立刻被扔掉。
@@ -3870,7 +4964,7 @@ fn build_tree(
                                 .then_some(&node_enabled as &dyn Fn(usize, FeatId) -> bool),
                             q,
                             p,
-                            depth + 1 < p.max_depth,
+                            retention,
                         )? {
                             gpu_done[i] = true;
                             gpu_candidates[i] = candidate;
@@ -3936,37 +5030,58 @@ fn build_tree(
                     // 采样列的原始局部下标,压实块或不采样时就是全部列。
                     // Every column of a block has the same width: dispatch once
                     // per block so the inner loops are monomorphised.
-                    crate::with_bins!(block.bins(), |data| {
-                        let all_cols = hist::block_columns(data, block.n_rows, block.n_feats());
-                        let cols: Vec<&[_]> = match selected_local {
-                            Some(sel) => sel.iter().map(|&l| all_cols[l]).collect(),
-                            None => all_cols,
-                        };
-                        debug_assert_eq!(cols.len(), plan.hist_feats.len());
-                        if depth == 0 && !drop_zero_rows {
-                            // 根节点走 None 那条路:少一层行下标的间接寻址,
-                            // 结果和传全部行完全一样(hist.rs 有断言钉着)。
-                            hist::build_cols(
-                                &cols,
-                                &plan.hist_offsets,
-                                gpair,
-                                None,
-                                &mut per_node[0].bins,
-                            );
-                        } else {
-                            // 本层所有要实际累加的节点一起走:行 id 区间在外、
-                            // 节点在内,同一段 bin/gpair 被所有节点复用
-                            // (见 `hist::build_nodes`)。逐位结果与逐节点
-                            // 调 `build` 相同。
-                            let mut targets: Vec<(&[RowId], &mut [GradPairFixed])> = level
-                                .iter()
-                                .zip(per_node.iter_mut())
-                                .filter(|(ln, _)| matches!(ln.hist_from, HistFrom::Accumulate))
-                                .map(|(ln, h)| (ln.rows.host(&rows_cur), h.bins.as_mut_slice()))
-                                .collect();
-                            hist::build_nodes_cols(&cols, &plan.hist_offsets, gpair, &mut targets);
-                        }
-                    });
+                    if let Some(backend) = cfg.histogram_backend.as_deref() {
+                        let mut targets: Vec<_> = level
+                            .iter()
+                            .zip(per_node.iter_mut())
+                            .filter(|(node, _)| matches!(node.hist_from, HistFrom::Accumulate))
+                            .map(|(node, h)| (node.rows.host(&rows_cur), h.bins.as_mut_slice()))
+                            .collect();
+                        backend.build(
+                            block.bins(),
+                            selected_local,
+                            &plan.hist_offsets,
+                            gpair,
+                            &mut targets,
+                        )?;
+                    } else {
+                        crate::with_bins!(block.bins(), |data| {
+                            let all_cols = hist::block_columns(data, block.n_rows, block.n_feats());
+                            let cols: Vec<&[_]> = match selected_local {
+                                Some(sel) => sel.iter().map(|&l| all_cols[l]).collect(),
+                                None => all_cols,
+                            };
+                            debug_assert_eq!(cols.len(), plan.hist_feats.len());
+                            if depth == 0 && !drop_zero_rows {
+                                // 根节点走 None 那条路:少一层行下标的间接寻址,
+                                // 结果和传全部行完全一样(hist.rs 有断言钉着)。
+                                hist::build_cols(
+                                    &cols,
+                                    &plan.hist_offsets,
+                                    gpair,
+                                    None,
+                                    &mut per_node[0].bins,
+                                );
+                            } else {
+                                // 本层所有要实际累加的节点一起走:行 id 区间在外、
+                                // 节点在内,同一段 bin/gpair 被所有节点复用
+                                // (见 `hist::build_nodes`)。逐位结果与逐节点
+                                // 调 `build` 相同。
+                                let mut targets: Vec<(&[RowId], &mut [GradPairFixed])> = level
+                                    .iter()
+                                    .zip(per_node.iter_mut())
+                                    .filter(|(ln, _)| matches!(ln.hist_from, HistFrom::Accumulate))
+                                    .map(|(ln, h)| (ln.rows.host(&rows_cur), h.bins.as_mut_slice()))
+                                    .collect();
+                                hist::build_nodes_cols(
+                                    &cols,
+                                    &plan.hist_offsets,
+                                    gpair,
+                                    &mut targets,
+                                );
+                            }
+                        });
+                    }
                 }
                 // 再用父 - 兄弟补上剩下的。分两趟是为了不依赖兄弟在本层
                 // 里的先后顺序。
@@ -3993,6 +5108,8 @@ fn build_tree(
                                 width,
                                 "parent histogram {parent} was claimed more than once (or has the wrong width)"
                             );
+                        // Both operands are already on the host. Reuse the parent's
+                        // allocation here. Resident blocks fuse subtraction in level_score.
                         hist::subtract_in_place(&mut out, &per_node[sibling]);
                         per_node[i] = out;
                     }
@@ -4037,23 +5154,33 @@ fn build_tree(
                     .enumerate()
                     .map(|(i, ln)| {
                         if gpu_done[i] {
-                            return gpu_candidates[i].clone();
+                            return Ok(gpu_candidates[i].clone());
                         }
-                        split::best_split_in_block_typed(
+                        score_histogram(
+                            cfg.histogram_backend.as_deref(),
                             &per_node[i],
-                            &plan.hist_feats,
-                            &plan.hist_offsets,
+                            plan,
                             ln.sum,
                             q,
                             p,
                             enum_features(i),
-                            monotone_at(p, ln.bounds),
+                            ln.bounds,
                             cuts.has_categorical().then(|| cuts.categorical_flags()),
                         )
                     })
-                    .collect();
+                    .collect::<anyhow::Result<_>>()?;
                 Ok((per_node, BlockSplits::Independent(cands)))
             };
+            if stream_level && depth > 0 && resident_parent {
+                if let Some(backend) = cfg.histogram_backend.as_deref() {
+                    if backend.stream_cached(phys, depth as usize)? {
+                        return run(None, None);
+                    }
+                }
+            }
+            if resident_level_eligible && resident_parent {
+                return run(None, None);
+            }
             // Check the dedicated resident slot before asking the source to
             // materialize bins. Its payload passed source/shape validation
             // on first upload; current tree metadata still goes through the
@@ -4085,12 +5212,31 @@ fn build_tree(
         };
         // Paired histogram and split results retain per-block ownership.
         #[allow(clippy::type_complexity)]
-        let per_block: anyhow::Result<Vec<(Vec<Histogram>, BlockSplits)>> = if two_phase {
+        let per_block: anyhow::Result<Vec<(Vec<Histogram>, BlockSplits)>> = if let Some(groups) =
+            batch
+        {
+            anyhow::ensure!(groups.len() == plans.len(), "wrong resident block count");
+            groups
+                .into_iter()
+                .zip(&plans)
+                .map(|(mut candidates, plan)| {
+                    anyhow::ensure!(candidates.len() == level.len(), "wrong resident node count");
+                    for candidate in candidates.iter_mut().flatten() {
+                        candidate.feat = *plan
+                            .hist_feats
+                            .get(candidate.feat as usize)
+                            .context("resident batch feature outside its block")?;
+                    }
+                    Ok((Vec::new(), BlockSplits::Independent(candidates)))
+                })
+                .collect()
+        } else if two_phase {
             items.into_iter().map(&block_fn).collect()
         } else {
             items.into_par_iter().map(&block_fn).collect()
         };
         let per_block = per_block?;
+        drop(hist_score_wall);
         drop(hist_phase);
         drop(_phase);
 
@@ -4100,6 +5246,7 @@ fn build_tree(
         // (与顺序无关),块间的归约顺序在这里固定死。少了任何一件,
         // 并列的候选就会因为"哪个线程先跑完"而胜负不同 ——
         // tests/bit_exact_vs_xgboost.rs 盯着这条。
+        let merge_wall = round_wall.timer(RoundStep::Merge, Some(depth as usize));
         let split_reduce_phase = crate::diagnostic::Phase::new(b"fb.host.split_reduce\0");
         let mut best: Vec<Option<SplitCandidate>> = vec![None; level.len()];
         let mut best_level: Option<split::LevelSplit> = None;
@@ -4150,6 +5297,8 @@ fn build_tree(
             }
         }
         drop(split_reduce_phase);
+        drop(merge_wall);
+        let partition_wall = round_wall.timer(RoundStep::Partition, Some(depth as usize));
         let partition_phase = crate::diagnostic::Phase::new(b"fb.host.partition\0");
 
         // ---- 第二趟:行重分区 ----
@@ -4291,6 +5440,10 @@ fn build_tree(
                 );
             }
         }
+        // With resident row indices and host descent, no consumer reads
+        // child spans after the final split. Avoid a full partition and fence.
+        let skip_terminal_partition =
+            device_spans && !device_leaf_updates && depth + 1 == p.max_depth;
         if gpu.is_none() {
             // CPU:整层一起分(见 `partition_level_host`)。节点按层内顺序,
             // 也就是按行缓冲里的位置升序。
@@ -4302,17 +5455,105 @@ fn build_tree(
                     _ => None,
                 })
                 .collect();
-            if !nodes.is_empty() {
-                if rows_next.len() != rows_cur.len() {
-                    rows_next = vec![0 as RowId; rows_cur.len()];
+            if !nodes.is_empty() && !skip_terminal_partition {
+                let mut counts = None;
+                if device_spans
+                    || (depth == 0
+                        // Device spans require host columns for the final
+                        // prediction update, including when tiles are cached.
+                        && source.has_resident_columns()
+                        && (resident_level_eligible || stream_level)
+                        && !hists.is_empty()
+                        && hists.iter().all(Vec::is_empty))
+                {
+                    let mut jobs = Vec::with_capacity(nodes.len());
+                    for (span, split) in &nodes {
+                        let (block, local) = plans
+                            .iter()
+                            .find_map(|plan| {
+                                plan.hist_feats
+                                    .iter()
+                                    .position(|&f| f == split.feat)
+                                    .map(|local| (plan.physical, local))
+                            })
+                            .context("winning feature outside resident blocks")?;
+                        jobs.push([
+                            u32::try_from(block)?,
+                            u32::try_from(local)?,
+                            u32::try_from(span.start)?,
+                            u32::try_from(span.len)?,
+                            split.bin as u32,
+                            split.missing_left as u32,
+                            0,
+                        ]);
+                    }
+                    let backend = cfg
+                        .histogram_backend
+                        .as_deref()
+                        .context("missing resident backend")?;
+                    if chain_levels
+                        && depth + 1 < p.max_depth
+                        && (p.max_leaves == 0 || leaf_count + (jobs.len() as u32) < p.max_leaves)
+                    {
+                        let mut totals = Vec::with_capacity(jobs.len() * 2);
+                        for (job, (parent, c)) in jobs.iter_mut().zip(
+                            chosen
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(i, c)| c.as_ref().map(|s| (i, s))),
+                        ) {
+                            job[6] = parent as u32;
+                            totals.extend([c.left, c.right]);
+                        }
+                        let blocks: Vec<_> = plans
+                            .iter()
+                            .map(|plan| (plan.physical, plan.hist_offsets.as_slice()))
+                            .collect();
+                        if let Some((left, winners)) =
+                            backend.partition_and_score(depth as usize, &jobs, &blocks, &totals)?
+                        {
+                            counts = Some(left);
+                            next_batch = Some(winners);
+                        }
+                    }
+                    if counts.is_none() {
+                        counts = backend.partition_level(depth as usize, &jobs)?;
+                    }
+                    anyhow::ensure!(!device_spans || counts.is_some(), "lost resident partition");
                 }
-                let spans = partition_level_host(
-                    &rows_cur,
-                    &mut rows_next,
-                    &nodes,
-                    PartCols::for_nodes(source, &nodes),
-                    comm,
-                )?;
+                let spans = if let Some(counts) = counts {
+                    anyhow::ensure!(counts.len() == nodes.len(), "wrong partition count");
+                    device_spans = true;
+                    device_generation = Some(depth as usize);
+                    let mut spans = Vec::with_capacity(nodes.len());
+                    for ((span, _), count) in nodes.iter().zip(counts) {
+                        let left = count as usize;
+                        anyhow::ensure!(left <= span.len, "invalid device left count");
+                        spans.push((
+                            HostSpan {
+                                start: span.start,
+                                len: left,
+                            },
+                            HostSpan {
+                                start: span.start + left,
+                                len: span.len - left,
+                            },
+                        ));
+                    }
+                    spans
+                } else {
+                    if rows_next.len() != rows_cur.len() {
+                        rows_next = vec![0 as RowId; rows_cur.len()];
+                    }
+                    partition_training_rows(
+                        cfg.histogram_backend.as_deref(),
+                        source,
+                        &rows_cur,
+                        &mut rows_next,
+                        &nodes,
+                        comm,
+                    )?
+                };
                 let mut spans = spans.into_iter();
                 for (i, c) in chosen.iter().enumerate() {
                     if c.is_some() {
@@ -4407,9 +5648,12 @@ fn build_tree(
         }
 
         drop(partition_phase);
+        drop(partition_wall);
+        let apply_wall = round_wall.timer(RoundStep::Apply, Some(depth as usize));
         let _next_phase = crate::diagnostic::Phase::new(b"fb.host.next_level\0");
         let _t = prof::Timer::new(&prof::NEXT_LEVEL);
         let mut next: Vec<LevelNode> = Vec::new();
+        let mut vulkan_leaves: Vec<(usize, usize, f32)> = Vec::new();
         // GPU 终叶整层攒起来,一次 launch 写完(见 `assign_leaf_values`)。
         let mut gpu_leaves: Vec<(crate::backend::cuda::GpuRowSpan, f32)> = Vec::new();
         for (i, ln) in level.into_iter().enumerate() {
@@ -4419,7 +5663,14 @@ fn build_tree(
                 let value = t.nodes[ln.node].leaf_value;
                 if gpu.is_some() {
                     gpu_leaves.push((ln.rows.device(), value));
-                } else {
+                } else if device_spans && device_leaf_updates {
+                    let span = match ln.rows {
+                        NodeRows::Host(span) => span,
+                        NodeRows::Device(_) => unreachable!("CUDA spans require a CUDA context"),
+                    };
+                    vulkan_leaves.push((span.start, span.len, value));
+                    device_leaf_rows += span.len;
+                } else if !device_spans {
                     let _t_pred = prof::Timer::new(&prof::UPDATE_PRED);
                     for &row in ln.rows.host(&rows_cur) {
                         predictions[row as usize] += value;
@@ -4460,7 +5711,7 @@ fn build_tree(
                 t.set_categories(ln.node, cats);
             }
 
-            if drop_zero_rows {
+            if drop_zero_rows || device_spans {
                 if split_info.len() <= ln_node {
                     split_info.resize(ln_node + 1, DropSplit::default());
                 }
@@ -4470,6 +5721,9 @@ fn build_tree(
                     missing_left: c.missing_left,
                     cats: c.cats,
                 };
+            }
+            if skip_terminal_partition {
+                continue;
             }
             let (left_rows, right_rows) = partitions[i].take().expect("partitioned by block above");
 
@@ -4508,6 +5762,15 @@ fn build_tree(
 
         drop(_t);
         parent_hists = hists;
+        if gpu.is_none() && device_spans && device_leaf_updates && !vulkan_leaves.is_empty() {
+            let generation = depth
+                .checked_sub(1)
+                .context("Vulkan terminal rows have no parent generation")?;
+            cfg.histogram_backend
+                .as_deref()
+                .expect("device leaf updates require a histogram backend")
+                .assign_leaf_values(generation as usize, &vulkan_leaves)?;
+        }
         if let Some(ctx) = gpu {
             // 这些行还在本层的行缓冲里;下一层的分区在同一条 stream 上排在后面。
             ctx.assign_leaf_values(&gpu_leaves)?;
@@ -4515,14 +5778,19 @@ fn build_tree(
         }
         // 孩子的行已经在 `rows_next` 里;本层不分裂的叶子刚才已从 `rows_cur`
         // 施加完,旧缓冲从此只当下一层的输出用。
-        if gpu.is_none() {
+        if gpu.is_none() && !device_spans {
             std::mem::swap(&mut rows_cur, &mut rows_next);
         }
         level = next;
+        drop(apply_wall);
     }
 
     // max_depth 用尽时,最后一次分裂产生的孩子还留在 level 里;
     // max_depth == 0 时这里处理根叶子。其它提前停下的叶子已在上面写过。
+    if let Some(started) = begin_started.take() {
+        round_wall.record(RoundStep::Begin, started.elapsed());
+    }
+    let _finish_wall = round_wall.timer(RoundStep::Finish, None);
     {
         let _t = prof::Timer::new(&prof::UPDATE_PRED);
         if let Some(ctx) = gpu {
@@ -4534,7 +5802,7 @@ fn build_tree(
                 })
                 .collect();
             ctx.assign_leaf_values(&leaves)?;
-        } else {
+        } else if !device_spans {
             let leaves: Vec<(&[RowId], f32)> = level
                 .iter()
                 .map(|ln| {
@@ -4546,10 +5814,90 @@ fn build_tree(
             drop(leaves);
             // Keep row-buffer release in the same profiled phase as before.
             drop(level);
+        } else if device_leaf_updates {
+            let leaves: Vec<_> = level
+                .iter()
+                .map(|ln| {
+                    debug_assert!(t.nodes[ln.node].is_leaf);
+                    let span = match ln.rows {
+                        NodeRows::Host(span) => span,
+                        NodeRows::Device(_) => unreachable!("CUDA spans require a CUDA context"),
+                    };
+                    (span.start, span.len, t.nodes[ln.node].leaf_value)
+                })
+                .collect();
+            device_leaf_rows += leaves.iter().map(|leaf| leaf.1).sum::<usize>();
+            let generation = device_generation
+                .context("Vulkan terminal leaves have no device row generation")?;
+            cfg.histogram_backend
+                .as_deref()
+                .expect("device leaf updates require a histogram backend")
+                .assign_leaf_values(generation, &leaves)?;
         }
     }
 
-    if drop_zero_rows {
+    if device_spans && device_leaf_updates {
+        anyhow::ensure!(
+            device_leaf_rows == source.n_rows(),
+            "Vulkan terminal leaves covered {device_leaf_rows} rows, expected {}",
+            source.n_rows()
+        );
+        cfg.histogram_backend
+            .as_deref()
+            .expect("device leaf updates require a histogram backend")
+            .finish_leaf_updates(predictions)?;
+    } else if drop_zero_rows || device_spans {
+        // Numeric resident trees can reuse physical column slots to route
+        // every row, including those dropped by gradient sampling.
+        if device_spans
+            && deferred
+            && resident_level_eligible
+            && !stream_level
+            && plans.len() <= 2
+            && plans.iter().all(|plan| !plan.compact)
+        {
+            let mut nodes = Vec::with_capacity(t.nodes.len());
+            for (i, node) in t.nodes.iter().enumerate() {
+                if node.is_leaf {
+                    nodes.push([u32::MAX, node.leaf_value.to_bits(), 0, 0, 0, 0]);
+                } else {
+                    let sp = &split_info[i];
+                    let (block, slot) = plans
+                        .iter()
+                        .find_map(|p| {
+                            p.handed_feats
+                                .iter()
+                                .position(|&f| f == sp.feat)
+                                .map(|s| (p.physical, s))
+                        })
+                        .context("missing feature")?;
+                    nodes.push([
+                        block as u32,
+                        slot as u32,
+                        sp.bin as u32,
+                        sp.missing_left as u32,
+                        node.left as u32,
+                        node.right as u32,
+                    ]);
+                }
+            }
+            if cfg
+                .histogram_backend
+                .as_deref()
+                .unwrap()
+                .update_from_bins(&mut nodes, predictions)?
+            {
+                return Ok(t);
+            }
+        }
+        if live_margins {
+            // A declined traversal has not applied this tree. Recover the
+            // preceding tree's margins before the all-row host descent.
+            cfg.histogram_backend
+                .as_deref()
+                .unwrap()
+                .end_margins(Some(predictions))?;
+        }
         apply_dropped_rows(
             &t,
             &split_info,
@@ -4557,6 +5905,7 @@ fn build_tree(
             gpair,
             host_nonzero.as_ref(),
             predictions,
+            device_spans,
         )?;
     }
 
@@ -4650,7 +5999,8 @@ struct DropSplit {
     cats: Option<crate::categorical::CatBits>,
 }
 
-/// 沿已建好的树给**没进行集合**的行(梯度全零的行)施加叶子值。
+/// 通常只给未参与分区的零梯度行施加叶子值。Vulkan 行索引驻留显存时，
+/// all_rows 为真，整棵树只在这里更新一次所有训练行，包括提前结束的叶子。
 ///
 /// 每行一次随机访问下降,最多 `max_depth` 步;分裂用的比较和分区那一遍
 /// 完全相同(`bin < 边界`,缺失走记下的方向),所以每行落到的叶子、
@@ -4671,8 +6021,12 @@ fn apply_dropped_rows(
     gpair: &[GradPairFixed],
     nonzero: Option<&NonzeroBits>,
     predictions: &mut [f32],
+    all_rows: bool,
 ) -> anyhow::Result<()> {
-    anyhow::ensure!(gpair.len() == predictions.len());
+    let _profile = prof::VulkanCpuProfileTimer::dropped_rows(all_rows);
+    anyhow::ensure!(
+        all_rows || gpair.len() == predictions.len() || (gpair.is_empty() && nonzero.is_some())
+    );
     if t.nodes.is_empty() {
         return Ok(());
     }
@@ -4736,15 +6090,15 @@ fn apply_dropped_rows(
     // 64 的倍数:块与非零位图的字对齐。
     const CHUNK: usize = 1 << 15;
     let steps = &steps;
+    let detail = prof::vulkan_cpu_detail_enabled();
     predictions
         .par_chunks_mut(CHUNK)
-        .zip(gpair.par_chunks(CHUNK))
         .enumerate()
-        .for_each(|(c, (pred, g))| {
+        .for_each(|(c, pred)| {
             let base = c * CHUNK;
-            // 本块里被丢掉的行(块内偏移,升序)。
             let mut dropped: Vec<u32> = Vec::with_capacity(pred.len());
             match nonzero {
+                _ if all_rows => dropped.extend(0..pred.len() as u32),
                 Some(bits) => {
                     let words = &bits.words[base / 64..(base + pred.len()).div_ceil(64)];
                     for (wi, &w) in words.iter().enumerate() {
@@ -4760,6 +6114,7 @@ fn apply_dropped_rows(
                     }
                 }
                 None => {
+                    let g = &gpair[base..base + pred.len()];
                     let zero = GradPairFixed::default();
                     dropped.extend(
                         g.iter()
@@ -4769,17 +6124,12 @@ fn apply_dropped_rows(
                     );
                 }
             }
-            for lanes in dropped.chunks(DROP_LANES) {
+            let descend = |lanes: &[u32]| {
                 let mut node = [0u32; DROP_LANES];
                 for _ in 0..depth {
                     for (k, &i) in lanes.iter().enumerate() {
                         let st = &steps[node[k] as usize];
-                        // 树深 ≥ 1 时根是分裂节点,叶子借的根列与其它列
-                        // 同长,读取不会越界(树深 0 时根本不进这个循环)。
                         let bin = st.col.get(base + i as usize);
-                        // 与 `fill_partition_bits` 逐条相同:缺失走记下的方向;
-                        // 类别分裂里集合走右、其余(含未见过的编码)走左;
-                        // 数值分裂比 bin。
                         let go_left = if bin == st.missing {
                             st.missing_left
                         } else if let Some(cats) = st.cats {
@@ -4790,8 +6140,32 @@ fn apply_dropped_rows(
                         node[k] = st.next[(!go_left) as usize];
                     }
                 }
-                for (k, &i) in lanes.iter().enumerate() {
-                    pred[i as usize] += steps[node[k] as usize].value;
+                node
+            };
+            if detail {
+                // Measure whole chunks, so the clock does not run in the hot loop.
+                let mut leaf_indices = Vec::with_capacity(dropped.len());
+                let traversal_started = std::time::Instant::now();
+                for lanes in dropped.chunks(DROP_LANES) {
+                    leaf_indices.extend(descend(lanes).into_iter().take(lanes.len()));
+                }
+                let traversal_ns = traversal_started.elapsed().as_nanos() as u64;
+                let increment_started = std::time::Instant::now();
+                for (&i, &leaf) in dropped.iter().zip(&leaf_indices) {
+                    pred[i as usize] += steps[leaf as usize].value;
+                }
+                let increment_ns = increment_started.elapsed().as_nanos() as u64;
+                prof::VULKAN_CPU_TRAVERSAL_NS
+                    .fetch_add(traversal_ns, std::sync::atomic::Ordering::Relaxed);
+                prof::VULKAN_CPU_INCREMENT_NS
+                    .fetch_add(increment_ns, std::sync::atomic::Ordering::Relaxed);
+                prof::VULKAN_CPU_DETAIL_CHUNKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                for lanes in dropped.chunks(DROP_LANES) {
+                    let node = descend(lanes);
+                    for (k, &i) in lanes.iter().enumerate() {
+                        pred[i as usize] += steps[node[k] as usize].value;
+                    }
                 }
             }
         });
@@ -4838,6 +6212,62 @@ fn mask_and_bounds(gpair: &mut [GradPair], mask: Option<(u64, u64, u64)>) -> (f6
             || (0.0, 0.0, 0),
             |a, b| (a.0.max(b.0), a.1.max(b.1), a.2 + b.2),
         )
+}
+
+/// Mask the host upload before device quantization. Preserve every selected
+/// bit (including negative zero), and use positive zero for rejected rows.
+fn mask_upload<const COUNT: bool>(
+    gpair: &mut [GradPair],
+    (th, seed, tree): (u64, u64, u64),
+) -> (f64, f64, usize) {
+    const MIN_CHUNK: usize = 128;
+    const SIGNLESS: u32 = 0x7fff_ffff;
+    const POSITIVE_INFINITY: u32 = 0x7f80_0000;
+
+    let n = gpair.len();
+    let threads = rayon::current_num_threads().max(1);
+    let process_chunk = |base: usize, chunk: &mut [GradPair]| {
+        let (mut grad_max, mut hess_max, mut kept) = (0u32, 0u32, 0usize);
+        for (i, pair) in chunk.iter_mut().enumerate() {
+            let selected = crate::subsample::row_selected((base + i) as u64, th, seed, tree);
+            let keep_bits = 0u32.wrapping_sub(selected as u32);
+            let grad_bits = pair.grad.to_bits() & keep_bits;
+            let hess_bits = pair.hess.to_bits() & keep_bits;
+            pair.grad = f32::from_bits(grad_bits);
+            pair.hess = f32::from_bits(hess_bits);
+            grad_max = grad_max.max(grad_bits & SIGNLESS);
+            hess_max = hess_max.max(hess_bits & SIGNLESS);
+            if COUNT {
+                kept += selected as usize;
+            }
+        }
+        (grad_max, hess_max, kept)
+    };
+
+    let (grad_bits, hess_bits, kept) = if n <= threads.saturating_mul(MIN_CHUNK) {
+        process_chunk(0, gpair)
+    } else {
+        let target_chunks = threads.saturating_mul(4).max(1);
+        let chunk_rows = n
+            .div_ceil(target_chunks)
+            .clamp(MIN_CHUNK, PREP_CHUNK)
+            .min(n);
+        gpair
+            .par_chunks_mut(chunk_rows)
+            .enumerate()
+            .map(|(chunk, rows)| process_chunk(chunk * chunk_rows, rows))
+            .reduce(
+                || (0u32, 0u32, 0usize),
+                |a, b| (a.0.max(b.0), a.1.max(b.1), a.2 + b.2),
+            )
+    };
+
+    // Positive IEEE-754 bit patterns sort by magnitude. NaNs compare
+    // above +infinity, so clamp only the final maxima to match
+    // GradQuantizer::bound_of, which treats every nonfinite as infinity.
+    let grad_max = f32::from_bits(grad_bits.min(POSITIVE_INFINITY)) as f64;
+    let hess_max = f32::from_bits(hess_bits.min(POSITIVE_INFINITY)) as f64;
+    (grad_max, hess_max, kept)
 }
 
 /// 定点梯度不为零的行,一行一位(`PREP_CHUNK` 行一块),外加每块的个数。
@@ -5004,6 +6434,60 @@ fn monotone_at(p: &TrainParams, bounds: split::NodeBounds) -> Option<split::Mono
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn score_histogram(
+    backend: Option<&dyn hist::HistogramBackend>,
+    histogram: &Histogram,
+    plan: &BlockPlan,
+    sum: GradPairFixed,
+    q: &GradQuantizer,
+    p: &TrainParams,
+    mask: Option<&[FeatId]>,
+    bounds: split::NodeBounds,
+    categorical: Option<&[bool]>,
+) -> anyhow::Result<Option<SplitCandidate>> {
+    if let Some(backend) = backend {
+        let eligible = !p.has_monotone()
+            && p.interaction_constraints.is_empty()
+            && p.alpha == 0.0
+            && p.max_delta_step == 0.0
+            && categorical.is_none()
+            && mask.is_none_or(|mask| {
+                plan.hist_feats
+                    .iter()
+                    .all(|f| mask.binary_search(f).is_ok())
+            });
+        if eligible {
+            if let Some(mut candidate) = backend.score(
+                &histogram.bins,
+                &plan.hist_offsets,
+                sum,
+                [q.grad_scale().recip(), q.hess_scale().recip()],
+                [p.lambda, p.gamma, p.min_child_weight],
+            )? {
+                if let Some(split) = &mut candidate {
+                    split.feat = *plan
+                        .hist_feats
+                        .get(split.feat as usize)
+                        .context("split backend returned a feature outside its block")?;
+                }
+                return Ok(candidate);
+            }
+        }
+    }
+    Ok(split::best_split_in_block_typed(
+        histogram,
+        &plan.hist_feats,
+        &plan.hist_offsets,
+        sum,
+        q,
+        p,
+        mask,
+        monotone_at(p, bounds),
+        categorical,
+    ))
+}
+
 /// 一次分裂落地后两个孩子的叶子值和权重界。
 struct ChildLeaves {
     left_value: f32,
@@ -5018,6 +6502,7 @@ struct ChildLeaves {
 /// Each destination retains the original leaf/row addition order, even for
 /// repeated row IDs; only independent destination ranges execute concurrently.
 fn apply_host_leaf_updates(predictions: &mut [f32], leaves: &[(&[RowId], f32)]) {
+    let _profile = prof::VulkanCpuProfileTimer::leaf_updates();
     const CHUNK_ROWS: usize = 1 << 16;
     const MIN_PARALLEL_ROWS: usize = 2 * CHUNK_ROWS;
     assert!(
@@ -5226,6 +6711,84 @@ impl<'a> PartCols<'a> {
             None => Self::Fetch(source),
         }
     }
+}
+
+fn partition_training_rows(
+    backend: Option<&dyn hist::HistogramBackend>,
+    source: &dyn BlockSource,
+    rows: &[RowId],
+    next: &mut [RowId],
+    nodes: &[(HostSpan, &SplitCandidate)],
+    comm: &dyn Comm,
+) -> anyhow::Result<Vec<(HostSpan, HostSpan)>> {
+    if let Some(backend) = backend.filter(|_| comm.size() == 1) {
+        // Share the column across nodes splitting on the same feature. A
+        // streaming source only needs to materialize one column at a time.
+        let mut by_feature = std::collections::BTreeMap::<FeatId, Vec<usize>>::new();
+        for (index, (_, split)) in nodes.iter().enumerate() {
+            by_feature.entry(split.feat).or_default().push(index);
+        }
+        let mut left_counts = vec![0; nodes.len()];
+        for (feature, indices) in by_feature {
+            let fetched;
+            let column = match source.resident_feature_column(feature) {
+                Some(column) => column,
+                None => {
+                    fetched = source.feature_column(feature)?;
+                    fetched.as_slice()
+                }
+            };
+            for index in indices {
+                let (span, split) = nodes[index];
+                let out = &mut next[span.start..span.start + span.len];
+                out.copy_from_slice(span.of(rows));
+                let mut words = split
+                    .cats
+                    .as_ref()
+                    .map(|cats| cats.to_words())
+                    .unwrap_or_default();
+                // An empty slice denotes a numeric split in the bridge.
+                if split.cats.is_some() && words.is_empty() {
+                    words.push(0);
+                }
+                let Some(left) =
+                    backend.partition(column, out, split.bin, split.missing_left, &words)?
+                else {
+                    // The original row arena is immutable, including spans the
+                    // backend already processed. Replaying the level is safe.
+                    return partition_level_host(
+                        rows,
+                        next,
+                        nodes,
+                        PartCols::for_nodes(source, nodes),
+                        comm,
+                    );
+                };
+                anyhow::ensure!(
+                    left <= span.len,
+                    "backend partition returned invalid left count"
+                );
+                left_counts[index] = left;
+            }
+        }
+        return Ok(nodes
+            .iter()
+            .zip(left_counts)
+            .map(|((span, _), left)| {
+                (
+                    HostSpan {
+                        start: span.start,
+                        len: left,
+                    },
+                    HostSpan {
+                        start: span.start + left,
+                        len: span.len - left,
+                    },
+                )
+            })
+            .collect());
+    }
+    partition_level_host(rows, next, nodes, PartCols::for_nodes(source, nodes), comm)
 }
 
 fn partition_level_host(
@@ -5711,6 +7274,49 @@ fn apply_prediction_column(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn resident_work_counts_one_gradient_buffer_per_device() {
+        const MIB: u128 = 1024 * 1024;
+        let rows = 1 << 20;
+        assert_eq!(super::resident_gradient_bytes(rows), 16 * MIB);
+        assert_eq!((4 - 1) * super::resident_gradient_bytes(16_000), 768_000);
+        // Four blocks at 124 MiB each plus one shared 16 MiB buffer.
+        let blocks = [(64 * MIB, 28 * MIB, 28); 4];
+        assert!(super::resident_work_fits(
+            rows,
+            96 << 20,
+            512 << 20,
+            blocks.into_iter()
+        ));
+        assert!(!super::resident_work_fits(
+            rows + 1,
+            96 << 20,
+            512 << 20,
+            blocks.into_iter()
+        ));
+        let one = [(1, 1, 1)];
+        assert!(super::resident_work_fits(
+            6 * rows,
+            96 << 20,
+            512 << 20,
+            one.into_iter()
+        ));
+        assert!(!super::resident_work_fits(
+            6 * rows + 1,
+            96 << 20,
+            512 << 20,
+            one.into_iter()
+        ));
+        for too_large in [(96 * MIB + 1, 1, 1), (1, 96 * MIB + 1, 1), (1, 1, 65536)] {
+            assert!(!super::resident_work_fits(
+                rows,
+                96 << 20,
+                512 << 20,
+                [too_large].into_iter()
+            ));
+        }
+    }
+
     #[test]
     fn identity_rows_matches_the_serial_range() {
         for n in [0usize, 1, 7, (1 << 18) - 1, (1 << 18) + 5, 700_001] {
@@ -6212,6 +7818,49 @@ mod tests {
             let want_right: Vec<u8> = (0..8).filter(|&j| mask & (1 << j) == 0).collect();
             assert_eq!(&order.left[..order.n_left as usize], want_left);
             assert_eq!(&order.right[..8 - order.n_left as usize], want_right);
+        }
+    }
+
+    #[test]
+    fn upload_mask_preserves_bits_and_bounds() {
+        let edge = [
+            0.0,
+            -0.0,
+            f32::from_bits(1),
+            -f32::MAX,
+            f32::MAX,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ];
+        for threads in [1, 4] {
+            crate::threading::build_pool(threads).unwrap().install(|| {
+                for len in [0, 1, 127, 128, 129, PREP_CHUNK + 17] {
+                    for threshold in [0, crate::subsample::threshold_for(0.6), u64::MAX] {
+                        let key = (threshold, 11, 7);
+                        let mut expected: Vec<_> = (0..len)
+                            .map(|i| GradPair {
+                                grad: edge[i % edge.len()],
+                                hess: edge[(i + 3) % edge.len()],
+                            })
+                            .collect();
+                        let mut actual = expected.clone();
+                        let mut uncounted = expected.clone();
+                        let reference = mask_and_bounds(&mut expected, Some(key));
+                        assert_eq!(mask_upload::<true>(&mut actual, key), reference);
+                        assert_eq!(
+                            mask_upload::<false>(&mut uncounted, key),
+                            (reference.0, reference.1, 0)
+                        );
+                        for (a, b) in actual.iter().chain(&uncounted).zip(expected.iter().cycle()) {
+                            assert_eq!(
+                                (a.grad.to_bits(), a.hess.to_bits()),
+                                (b.grad.to_bits(), b.hess.to_bits())
+                            );
+                        }
+                    }
+                }
+            });
         }
     }
 

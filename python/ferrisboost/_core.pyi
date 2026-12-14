@@ -108,16 +108,24 @@ class Model:
         missing: float = ...,
         base_margin: Any = None,
         strict_shape: bool = False,
+        device: str | None = None,
     ) -> NDArray[np.float32]:
         """Return ordered float32 predictions from an array or path specs.
+
+        device="cpu" selects CPU scoring. device="cuda" selects CUDA ordinal 0
+        and "cuda:N" selects ordinal N, even for a single row or small file batch.
+        CUDA SHAP and leaf predictions support ordinal 0. Use device="vulkan" or
+        "vulkan:N[,M...]" for scores, margins or leaf indices. SHAP values
+        and interactions are unavailable on Vulkan. use_gpu=True conflicts
+        with CPU and Vulkan.
 
         base_margin (XGBoost semantics) is a per-row starting raw margin that
         replaces the model's base_score: each row is base_margin plus its leaf
         values, accumulated in tree order. Arrays give shape (n,) ((n,
         num_class) for multiclass); file inputs give the column name (a list of
         num_class names for multiclass) of a column that sits next to the
-        features, which requires a model with feature names. It also becomes
-        the bias term of pred_contribs / pred_interactions. pred_leaf ignores
+        features, which requires a model with feature names. It replaces the
+        intercept in the bias term of pred_contribs / pred_interactions. pred_leaf ignores
         it. use_gpu=True accepts base_margin too (the device starts each row
         from its margin; results equal the CPU).
 
@@ -168,9 +176,11 @@ class Model:
         models with categorical splits on the GPU too (bit-identical to the CPU).
 
         strict_shape=True (XGBoost's strict_shape) makes the shape independent
-        of the model type: the output-group axis is always present. Values and
-        margins are (n, groups) (groups is 1 for regression, binary, ranking,
-        single-quantile and multi:softmax), pred_contribs (n, groups, F + 1),
+        of the model type: the output-group axis is always present. Scores and
+        margins are (n, groups). For multi:softmax, class indices have one
+        column and raw margins have num_class columns. Explanations use one
+        group per class or quantile, or one for single-output models:
+        pred_contribs (n, groups, F + 1),
         pred_interactions (n, groups, F + 1, F + 1) and pred_leaf (n, rounds,
         groups, 1). It reshapes the finished result (a view); pred_leaf needs
         n_trees to be a whole number of rounds.
@@ -186,8 +196,7 @@ class Model:
           (n, n_features + 1) with the bias last, or (n, num_class,
           n_features + 1) for multiclass. Each row sums to the raw margin.
         * approx_contribs=True (with pred_contribs): Saabas attribution
-          instead of TreeSHAP. Ignored unless pred_contribs is set; raises
-          with pred_interactions, where XGBoost 3.4.1 returns only a diagonal.
+          instead of TreeSHAP. Unsupported on Vulkan and with pred_interactions.
         * pred_interactions=True: SHAP interaction values, shape
           (n, n_features + 1, n_features + 1), multiclass adds a class axis
           after the row axis. Memory is n * (n_features + 1) ** 2 floats.
@@ -223,17 +232,19 @@ class Model:
         iteration_range: tuple[int, int] | None = None,
         missing: float = ...,
         base_margin: str | Sequence[str] | None = None,
+        device: str | None = None,
     ) -> int:
-        """CPU-score file inputs and write ordered float32 predictions to Parquet.
+        """Write ordered float32 predictions to Parquet using the selected device.
 
         The target must not exist. Return the number of rows written. Multiclass
         models and multi-quantile models write columns {prediction_column}_0,
         {prediction_column}_1, ... (multi:softprob, output_margin=True, or one
         column per quantile) or one class-index column (multi:softmax). Every
-        output streams in bounded batches (the input is read once; each batch is
-        scored for all outputs and written before the next is read). missing has
+        output streams in bounded batches. File-based margins are read separately.
+        missing has
         the same meaning as in predict. base_margin names the file column(s) holding
-        the per-row starting margin (see predict).
+        the per-row starting margin (see predict). device defaults to CPU and accepts
+        the same explicit CUDA and Vulkan selectors as predict.
         """
         ...
     def save_model(
@@ -286,6 +297,19 @@ def train_dense(
     params["_feature_types"] is an optional list of bools (True = categorical,
     one per feature); ferrisboost.train fills it from feature_types and dtypes.
     """
+    ...
+def _gpu_work_unit(
+    rows: int,
+    features: int,
+    bins: int,
+    nodes: int,
+    cached_parents: int,
+    tiles: int,
+    max_batch: int,
+    max_lanes: int,
+    workspace_bytes: int,
+) -> tuple[int, int, int, int, int]:
+    """Return batch size, concurrent tiles, estimated misses, repeated rows and waves."""
     ...
 def rank_score(
     metric: str | CustomMetric,

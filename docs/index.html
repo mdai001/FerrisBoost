@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>FerrisBoost — Rust-backed gradient boosted trees</title>
-  <meta name="description" content="FerrisBoost is a Rust-backed gradient boosted tree library for large tabular data with direct Parquet, CSV, Arrow, and NumPy input and optional CUDA acceleration.">
+  <meta name="description" content="FerrisBoost is a Rust-backed gradient boosted tree library for large tabular data with direct Parquet, CSV, Arrow, and NumPy input and optional CUDA acceleration. Vulkan support is in development.">
   <meta name="robots" content="index,follow">
   <link rel="canonical" href="https://mdai001.github.io/FerrisBoost/">
   <link rel="stylesheet" href="./styles.css">
@@ -13,7 +13,7 @@
     "@context": "https://schema.org",
     "@type": "SoftwareSourceCode",
     "name": "FerrisBoost",
-    "description": "Rust-backed gradient boosted trees for large tabular data with Python bindings and optional CUDA acceleration.",
+    "description": "Rust-backed gradient boosted trees for large tabular data with Python bindings and optional CUDA acceleration. Vulkan support is in development.",
     "url": "https://mdai001.github.io/FerrisBoost/",
     "codeRepository": "https://github.com/mdai001/FerrisBoost",
     "programmingLanguage": ["Rust", "Python", "CUDA"],
@@ -33,7 +33,7 @@
 
   <main>
     <section class="hero">
-      <p class="label">Rust · Python · optional CUDA</p>
+      <p class="label">Rust · Python · CUDA · Vulkan (in development)</p>
       <h1>Gradient boosted trees for large tabular data.</h1>
       <p class="lead">FerrisBoost is a Rust-backed gradient-boosted tree library with XGBoost-compatible model interchange for supported objectives and a Python API with familiar parameter names. Training semantics can differ for some objectives; see the Python API How-To.</p>
       <p>FerrisBoost is an independent, column-blocked gradient boosting implementation licensed under Apache 2.0. It provides XGBoost-compatible model interchange for supported objectives, but does not use or depend on the XGBoost runtime and is not affiliated with or endorsed by the XGBoost project or its maintainers.</p>
@@ -45,15 +45,20 @@
 
     <section>
       <h2>Why FerrisBoost</h2>
-      <p>FerrisBoost uses a column-blocked histogram engine to process features in cache-conscious chunks, keep working memory bounded, and skip unselected columns during GPU histogram construction.</p>
+      <p>Train on large tabular datasets with a CPU or compatible GPUs.</p>
+
       <div class="grid">
         <article>
           <h3>File-first pipeline</h3>
           <p>Train directly from Parquet, CSV, CSV.gz, pandas DataFrames, PyArrow tables, or NumPy arrays without constructing an intermediate DMatrix.</p>
         </article>
         <article>
+          <h3>Optional Vulkan acceleration (in development)</h3>
+          <p>The release candidate lets you test Vulkan training and prediction on Linux and Windows. You can combine compatible GPUs from different vendors on the same machine.</p>
+        </article>
+        <article>
           <h3>Adaptive GPU memory</h3>
-          <p>The planner selects full residency, hybrid caching, or streaming execution based on the workload and available VRAM.</p>
+          <p>CUDA and Vulkan automatically adapt to available GPU memory and can stream larger datasets if one column block and its working buffers fit.</p>
         </article>
         <article>
           <h3>Multi-file Parquet cache</h3>
@@ -61,11 +66,11 @@
         </article>
         <article>
           <h3>Deterministic modes</h3>
-          <p><code>gpu_math="exact"</code> produces byte-identical CPU/GPU models. Fast mode remains deterministic.</p>
+          <p><code>gpu_math="exact"</code> produces byte-identical CPU/GPU models. CUDA fast mode is repeatable and can produce a different model.</p>
         </article>
         <article>
           <h3>XGBoost interchange</h3>
-          <p>Supported models save and load through an XGBoost-compatible JSON representation.</p>
+          <p>Exchange compatible <code>gbtree</code> JSON models with XGBoost for supported objectives.</p>
         </article>
       </div>
     </section>
@@ -73,7 +78,7 @@
     <section>
       <h2>Install</h2>
       <pre><code>pip install ferrisboost</code></pre>
-      <p>The portable wheel supports CPU use without an NVIDIA driver. CUDA is loaded only when a GPU device is requested.</p>
+      <p>CPU use needs no GPU driver. To try experimental Vulkan support, install the release candidate with <code>pip install ferrisboost==0.2.0rc1</code>.</p>
     </section>
 
     <section>
@@ -83,7 +88,7 @@
 model = fb.train(
     {
         "objective": "binary:logistic",
-        "device": "cuda",
+        "device": "cpu",
         "max_depth": 6,
     },
     "train.parquet",
@@ -97,12 +102,18 @@ prediction = model.predict("test.parquet")</code></pre>
 
     <section>
       <h2>Observed performance</h2>
-      <p>On the standardized HIGGS and Epsilon Parquet workloads reported in the README, FerrisBoost used 0.27–0.46× XGBoost setup time, 0.29–0.47× peak host RAM, and 0.43–0.72× combined RAM plus active VRAM on GPU. CPU training used 0.53–0.84× XGBoost CPU training time and GPU-fast training 0.37–0.73× XGBoost GPU training time. These results describe the tested workloads, not universal guarantees. These historical measurements predate 0.1.1.</p>
+      <p>See the <a href="https://github.com/mdai001/FerrisBoost#performance-vs-xgboost">README</a> for timing, memory and accuracy on the HIGGS and Epsilon Parquet workloads.</p>
     </section>
 
     <section>
       <h2>Changelog</h2>
       <p>See the <a href="https://github.com/mdai001/FerrisBoost/blob/develop/documents/howto.md">Python API How-To</a> for details.</p>
+      <h3>0.2.0rc1 (pre-release)</h3>
+      <ul>
+        <li>Added experimental Vulkan exact training and prediction on one or more local GPUs, including GPUs from different vendors.</li>
+        <li>CUDA and Vulkan adapt training settings automatically to the data and available GPU memory.</li>
+        <li>Added <code>fb.list_gpus()</code> to show CUDA and Vulkan device selectors.</li>
+      </ul>
       <h3>0.1.1.post1</h3>
       <ul>
         <li>Updated Arrow/Parquet to 60.2.0, PyO3 to 0.30.1, Rust NumPy bindings to 0.30.0, and cudarc to 0.19.10. Python and Rust APIs remain unchanged.</li>
@@ -132,8 +143,7 @@ prediction = model.predict("test.parquet")</code></pre>
         <li>Depthwise <code>max_leaves</code>, path-based <code>interaction_constraints</code>, feature sampling weights, and opt-in gradient-based row sampling.</li>
         <li>Additional scalar regression and classification objectives, plus Cox and AFT survival objectives.</li>
         <li>Rust custom metric and scalar custom objective extension points with batch adapters for Python.</li>
-        <li>Workload-scoped GPU refinements include coalesced split-input uploads, initialization-selected numeric split masks, and parallel large-row CUDA fast gradient sampling.</li>
-        <li>CPU prediction reuses scheduling metadata for repeated small-batch calls and reduces missing-value scan overhead.</li>
+        <li>Reduced overhead for repeated small-batch CPU predictions and improved GPU training on selected workloads.</li>
         <li>Single-GPU execution remains the supported device scope. Survival objectives and Python custom objectives support CPU and CUDA exact; CUDA fast is unsupported for them. Lossguide is deferred.</li>
       </ul>
       <h3>0.0.8</h3>
