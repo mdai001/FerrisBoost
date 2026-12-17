@@ -120,6 +120,40 @@ article {
   background: var(--surface);
 }
 
+.benchmark {
+  overflow-x: auto;
+  margin: 20px 0 16px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+}
+
+.benchmark table {
+  width: 100%;
+  border-collapse: collapse;
+  white-space: nowrap;
+  font-size: .9rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.benchmark th, .benchmark td {
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--line);
+  text-align: right;
+}
+
+.benchmark th:first-child {
+  position: sticky;
+  left: 0;
+  text-align: left;
+  background: var(--surface);
+  border-right: 1px solid var(--line);
+}
+
+.benchmark thead th { color: var(--green); }
+.benchmark tbody tr:last-child > * { border-bottom: 0; }
+.benchmark-note { margin-bottom: 12px; font-size: .94rem; }
+
 pre {
   overflow-x: auto;
   margin: 0 0 20px;

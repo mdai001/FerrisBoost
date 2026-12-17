@@ -18,13 +18,23 @@ XGBoost and its maintainers.
 - **Direct file input.** Train from Parquet, CSV or CSV.gz without building a separate input matrix. See the [benchmark results](#performance-vs-xgboost).
 - **Parquet training cache.** For large datasets, set `cache_budget_bytes` to limit the in-memory feature cache and `cache_path` to reuse it across runs. [Multi-file training](#multi-file-training) covers lists, directories and globs.
 - **[GPU acceleration without CUDA](#vulkan-training-and-prediction).** Experimental Vulkan support lets you train and predict on compatible AMD, Intel and NVIDIA GPUs on Linux and Windows. You can combine GPUs from different vendors on one machine.
-- **Large datasets.** CUDA and Vulkan can train on datasets larger than available GPU memory when the minimum working set fits on each selected GPU.
+- **Column-first streaming GPU training.** CUDA and Vulkan can train on datasets larger than GPU memory. FerrisBoost keeps column blocks on the GPU as memory allows and streams the rest as needed. Each selected GPU must have room for at least one column block and its working buffers.
 - **Column sampling**. Set `colsample_bytree` to use a fraction of the features for each tree. This can reduce training work on wide tables.
 - **Input formats**. Use Parquet, CSV, CSV.gz, pandas, PyArrow or NumPy. Parquet is recommended for repeated training and prediction. File predictions can be written directly to Parquet.
 
 ## Performance vs XGBoost
 
-On HIGGS and Epsilon, held-out classification accuracy was
+**XGBoost CUDA = 1.0×** for each metric. The planned comparison uses 500 rounds on HIGGS and Epsilon. Lower ratios mean less time or memory.
+
+| GPU backend | Setup | Training | Full training call | Peak host RAM | Active VRAM |
+|---|---:|---:|---:|---:|---:|
+| CUDA Exact | Pending | Pending | Pending | Pending | Pending |
+| CUDA Fast | Pending | Pending | Pending | Pending | Pending |
+| Vulkan Exact | Pending | Pending | Pending | Pending | Pending |
+
+Results are pending for all three backends. Each range will use the XGBoost CUDA median for the same dataset. The full training call includes setup. Active VRAM measures peak usage above idle.
+
+**Earlier 100-round results.** On HIGGS and Epsilon, held-out classification accuracy was
 **0.999–1.000×** that of XGBoost 3.4.1 CUDA. This range covers FerrisBoost
 CUDA Exact, CUDA Fast and Vulkan Exact. The comparison uses the same
 Parquet splits, 100 rounds, depth 6 and 255 bins, with XGBoost results

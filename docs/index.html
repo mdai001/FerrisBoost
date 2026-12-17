@@ -57,8 +57,8 @@
           <p>Experimental Vulkan support lets you train and predict on compatible AMD, Intel and NVIDIA GPUs on Linux and Windows. You can combine different vendors on one machine.</p>
         </article>
         <article>
-          <h3>Adaptive GPU memory</h3>
-          <p>CUDA and Vulkan can train on datasets larger than GPU memory when the minimum working set fits on each GPU.</p>
+          <h3>Column-first streaming GPU training</h3>
+          <p>CUDA and Vulkan can train on datasets larger than GPU memory. FerrisBoost keeps column blocks on the GPU as memory allows and streams the rest as needed. Each selected GPU must have room for at least one column block and its working buffers.</p>
         </article>
         <article>
           <h3>Multi-file Parquet cache</h3>
@@ -101,7 +101,21 @@ prediction = model.predict("test.parquet")</code></pre>
     </section>
 
     <section>
-      <h2>Performance</h2>
+      <h2 id="performance-vs-xgboost">Performance vs XGBoost</h2>
+      <p><strong>XGBoost CUDA = 1.0×</strong> for each metric. The planned comparison uses 500 rounds on HIGGS and Epsilon. Lower ratios mean less time or memory.</p>
+      <div class="benchmark" role="region" aria-label="GPU benchmark comparison" tabindex="0">
+        <table aria-labelledby="performance-vs-xgboost">
+          <thead>
+            <tr><th scope="col">GPU backend</th><th scope="col">Setup</th><th scope="col">Training</th><th scope="col">Full training call</th><th scope="col">Peak host RAM</th><th scope="col">Active VRAM</th></tr>
+          </thead>
+          <tbody>
+            <tr><th scope="row">CUDA Exact</th><td>Pending</td><td>Pending</td><td>Pending</td><td>Pending</td><td>Pending</td></tr>
+            <tr><th scope="row">CUDA Fast</th><td>Pending</td><td>Pending</td><td>Pending</td><td>Pending</td><td>Pending</td></tr>
+            <tr><th scope="row">Vulkan Exact</th><td>Pending</td><td>Pending</td><td>Pending</td><td>Pending</td><td>Pending</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="benchmark-note">Results are pending for all three backends. Each range will use the XGBoost CUDA median for the same dataset. The full training call includes setup. Active VRAM measures peak usage above idle.</p>
       <p>See the <a href="https://github.com/mdai001/FerrisBoost#performance-vs-xgboost">README comparison</a> for held-out accuracy on HIGGS and Epsilon.</p>
     </section>
 
