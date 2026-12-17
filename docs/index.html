@@ -102,21 +102,23 @@ prediction = model.predict("test.parquet")</code></pre>
 
     <section>
       <h2 id="performance-vs-xgboost">Performance vs XGBoost</h2>
-      <p><strong>XGBoost CUDA = 1.0×</strong> for each metric. HIGGS and Epsilon, 100 rounds. Lower is better.</p>
+      <p class="benchmark-note"><strong>XGBoost CUDA = 1.0×</strong> for each metric. Results for the 0.2.0rc1 development build are preliminary. Each range spans HIGGS and Epsilon, with two runs per dataset. We divided each FerrisBoost 0.2.0rc1 measurement by the archived XGBoost 3.4.1 CUDA median for the same dataset. Lower time and memory ratios are better.</p>
       <div class="benchmark" role="region" aria-label="GPU benchmark comparison" tabindex="0">
         <table aria-labelledby="performance-vs-xgboost">
           <thead>
-            <tr><th scope="col">GPU backend</th><th scope="col">Setup</th><th scope="col">Training</th><th scope="col">Full training call</th><th scope="col">Peak host RAM</th><th scope="col">Active VRAM</th></tr>
+            <tr><th scope="col">GPU backend</th><th scope="col">Setup</th><th scope="col">Training</th><th scope="col">Setup + training</th><th scope="col">Peak host RAM</th><th scope="col">Active VRAM</th></tr>
           </thead>
           <tbody>
-            <tr><th scope="row">CUDA Exact</th><td>0.22–0.45×</td><td>0.34–1.05×</td><td>0.24–0.57×</td><td>0.24–0.48×</td><td>0.64–0.83×</td></tr>
-            <tr><th scope="row">CUDA Fast</th><td>0.22–0.48×</td><td>0.33–0.42×</td><td>0.23–0.47×</td><td>0.25–0.37×</td><td>0.64–0.93×</td></tr>
-            <tr><th scope="row">Vulkan Exact</th><td>0.23–0.48×</td><td>0.44–0.69×</td><td>0.26–0.52×</td><td>0.26–0.43×</td><td>0.68–0.71×</td></tr>
+            <tr><th scope="row">CUDA exact</th><td>0.25–0.86×</td><td>0.37–1.17×</td><td>0.27–0.93×</td><td>0.26–0.48×</td><td>0.81–1.37×</td></tr>
+            <tr><th scope="row">CUDA fast</th><td>0.24–0.87×</td><td>0.34–0.47×</td><td>0.25–0.78×</td><td>0.26–0.38×</td><td>0.55–1.26×</td></tr>
+            <tr><th scope="row">Vulkan exact (in development)</th><td>0.26–0.89×</td><td>0.46–0.77×</td><td>0.29–0.87×</td><td>0.27–0.42×</td><td>0.47–0.77×</td></tr>
           </tbody>
         </table>
       </div>
-      <p class="benchmark-note">Historical ranges are approximate because hardware records are incomplete and setup timing differs.</p>
-      <p>See the <a href="https://github.com/mdai001/FerrisBoost#performance-vs-xgboost">README comparison</a> for held-out accuracy on HIGGS and Epsilon.</p>
+      <p class="benchmark-note">CUDA exact and Vulkan produced identical models and held-out predictions. Held-out accuracy was <strong>0.999–1.000×</strong> that of XGBoost CUDA.</p>
+      <p class="benchmark-note">Both benchmarks used the same Parquet splits, 100 rounds, depth 6 and 255 bins. Setup covers data preparation, including matrix creation for XGBoost. Training includes deferred GPU initialization and excludes setup and prediction. Active VRAM measures the sampled peak above idle. The November 2026 XGBoost archive lacks full hardware and driver details, so these ratios are approximate.</p>
+      <p class="benchmark-note"><strong>Historical CPU results (XGBoost CPU = 1.0×).</strong> FerrisBoost training time was <strong>0.53–0.84×</strong> across these workloads. CPU results predate this candidate.</p>
+      <p class="benchmark-note"><strong>Vulkan Fast</strong> did not deliver consistent speedups. FerrisBoost 0.2.0 supports Vulkan Exact only.</p>
     </section>
 
     <section>

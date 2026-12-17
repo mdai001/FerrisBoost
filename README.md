@@ -24,26 +24,30 @@ XGBoost and its maintainers.
 
 ## Performance vs XGBoost
 
-**XGBoost CUDA = 1.0×** for each metric. HIGGS and Epsilon, 100 rounds. Lower is better.
+**XGBoost CUDA = 1.0×** for each metric. Results for the 0.2.0rc1 development build are preliminary.
+Each range spans HIGGS and Epsilon, with two runs per dataset. We divided
+each FerrisBoost 0.2.0rc1 measurement by the archived XGBoost 3.4.1 CUDA
+median for the same dataset. Lower time and memory ratios are better.
 
-| GPU backend | Setup | Training | Full training call | Peak host RAM | Active VRAM |
+| GPU backend | Setup | Training | Setup + training | Peak host RAM | Active VRAM |
 |---|---:|---:|---:|---:|---:|
-| CUDA Exact | 0.22–0.45× | 0.34–1.05× | 0.24–0.57× | 0.24–0.48× | 0.64–0.83× |
-| CUDA Fast | 0.22–0.48× | 0.33–0.42× | 0.23–0.47× | 0.25–0.37× | 0.64–0.93× |
-| Vulkan Exact | 0.23–0.48× | 0.44–0.69× | 0.26–0.52× | 0.26–0.43× | 0.68–0.71× |
+| CUDA exact | 0.25–0.86× | 0.37–1.17× | 0.27–0.93× | 0.26–0.48× | 0.81–1.37× |
+| CUDA fast | 0.24–0.87× | 0.34–0.47× | 0.25–0.78× | 0.26–0.38× | 0.55–1.26× |
+| Vulkan exact (in development) | 0.26–0.89× | 0.46–0.77× | 0.29–0.87× | 0.27–0.42× | 0.47–0.77× |
 
-Historical ranges are approximate because hardware records are incomplete and setup timing differs.
+CUDA exact and Vulkan produced identical models and held-out predictions.
+Held-out accuracy was **0.999–1.000×** that of XGBoost CUDA.
 
-**Earlier 100-round results.** On HIGGS and Epsilon, held-out classification accuracy was
-**0.999–1.000×** that of XGBoost 3.4.1 CUDA. This range covers FerrisBoost
-CUDA Exact, CUDA Fast and Vulkan Exact. The comparison uses the same
-Parquet splits, 100 rounds, depth 6 and 255 bins, with XGBoost results
-from November 2026.
+Both benchmarks used the same Parquet splits, 100 rounds, depth 6 and
+255 bins. Setup covers data preparation, including matrix creation for XGBoost.
+Training includes deferred GPU initialization and excludes setup and prediction.
+Active VRAM measures the sampled peak above idle. The November 2026
+XGBoost archive lacks full hardware and driver details, so these ratios are approximate.
 
-CUDA Exact and Vulkan Exact produced identical models and held-out
-predictions on both datasets. On Epsilon, the wider dataset, Vulkan
-Exact and CUDA Fast had similar overall training times including data
-preparation. CUDA Fast finished sooner in both runs.
+**Historical CPU results (XGBoost CPU = 1.0×).** FerrisBoost training time
+was **0.53–0.84×** across these workloads. CPU results predate this candidate.
+
+**Vulkan Fast** did not deliver consistent speedups. FerrisBoost 0.2.0 supports Vulkan Exact only.
 
 ## Install
 
