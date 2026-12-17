@@ -103,6 +103,7 @@ prediction = model.predict("test.parquet")</code></pre>
     <section>
       <h2 id="performance-vs-xgboost">Performance vs XGBoost</h2>
       <p class="benchmark-note"><strong>XGBoost CUDA = 1.0×</strong> for each metric. Results for the 0.2.0rc1 development build are preliminary. Each range spans HIGGS and Epsilon, with two runs per dataset. We divided each FerrisBoost 0.2.0rc1 measurement by the archived XGBoost 3.4.1 CUDA median for the same dataset. Lower time and memory ratios are better.</p>
+      <p class="benchmark-note"><strong>Vulkan stability testing is ongoing. Vulkan results are preliminary.</strong></p>
       <div class="benchmark" role="region" aria-label="GPU benchmark comparison" tabindex="0">
         <table aria-labelledby="performance-vs-xgboost">
           <thead>
@@ -116,8 +117,7 @@ prediction = model.predict("test.parquet")</code></pre>
         </table>
       </div>
       <p class="benchmark-note">CUDA exact and Vulkan produced identical models and held-out predictions. Held-out accuracy was <strong>0.999–1.000×</strong> that of XGBoost CUDA.</p>
-      <p class="benchmark-note">Both benchmarks used the same Parquet splits, 100 rounds, depth 6 and 255 bins. Setup covers data preparation, including matrix creation for XGBoost. Training includes deferred GPU initialization and excludes setup and prediction. Active VRAM measures the sampled peak above idle. The November 2026 XGBoost archive lacks full hardware and driver details, so these ratios are approximate.</p>
-      <p class="benchmark-note"><strong>Historical CPU results (XGBoost CPU = 1.0×).</strong> FerrisBoost training time was <strong>0.53–0.84×</strong> across these workloads. CPU results predate this candidate.</p>
+      <p class="benchmark-note">Both benchmarks used the same Parquet splits, 100 rounds, depth 6 and 255 bins. Setup covers data preparation, including matrix creation for XGBoost. Training includes deferred GPU initialization and excludes setup and prediction.</p>
       <p class="benchmark-note"><strong>Vulkan Fast</strong> did not deliver consistent speedups. FerrisBoost 0.2.0 supports Vulkan Exact only.</p>
     </section>
 

@@ -29,6 +29,8 @@ Each range spans HIGGS and Epsilon, with two runs per dataset. We divided
 each FerrisBoost 0.2.0rc1 measurement by the archived XGBoost 3.4.1 CUDA
 median for the same dataset. Lower time and memory ratios are better.
 
+**Vulkan stability testing is ongoing. Vulkan results are preliminary.**
+
 | GPU backend | Setup | Training | Setup + training | Peak host RAM | Active VRAM |
 |---|---:|---:|---:|---:|---:|
 | CUDA exact | 0.25–0.86× | 0.37–1.17× | 0.27–0.93× | 0.26–0.48× | 0.81–1.37× |
@@ -41,11 +43,6 @@ Held-out accuracy was **0.999–1.000×** that of XGBoost CUDA.
 Both benchmarks used the same Parquet splits, 100 rounds, depth 6 and
 255 bins. Setup covers data preparation, including matrix creation for XGBoost.
 Training includes deferred GPU initialization and excludes setup and prediction.
-Active VRAM measures the sampled peak above idle. The November 2026
-XGBoost archive lacks full hardware and driver details, so these ratios are approximate.
-
-**Historical CPU results (XGBoost CPU = 1.0×).** FerrisBoost training time
-was **0.53–0.84×** across these workloads. CPU results predate this candidate.
 
 **Vulkan Fast** did not deliver consistent speedups. FerrisBoost 0.2.0 supports Vulkan Exact only.
 
