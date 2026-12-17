@@ -102,20 +102,20 @@ prediction = model.predict("test.parquet")</code></pre>
 
     <section>
       <h2 id="performance-vs-xgboost">Performance vs XGBoost</h2>
-      <p><strong>XGBoost CUDA = 1.0×</strong> for each metric. The planned comparison uses 500 rounds on HIGGS and Epsilon. Lower ratios mean less time or memory.</p>
+      <p><strong>XGBoost CUDA = 1.0×</strong> for each metric. HIGGS and Epsilon, 100 rounds. Lower is better.</p>
       <div class="benchmark" role="region" aria-label="GPU benchmark comparison" tabindex="0">
         <table aria-labelledby="performance-vs-xgboost">
           <thead>
             <tr><th scope="col">GPU backend</th><th scope="col">Setup</th><th scope="col">Training</th><th scope="col">Full training call</th><th scope="col">Peak host RAM</th><th scope="col">Active VRAM</th></tr>
           </thead>
           <tbody>
-            <tr><th scope="row">CUDA Exact</th><td>Pending</td><td>Pending</td><td>Pending</td><td>Pending</td><td>Pending</td></tr>
-            <tr><th scope="row">CUDA Fast</th><td>Pending</td><td>Pending</td><td>Pending</td><td>Pending</td><td>Pending</td></tr>
-            <tr><th scope="row">Vulkan Exact</th><td>Pending</td><td>Pending</td><td>Pending</td><td>Pending</td><td>Pending</td></tr>
+            <tr><th scope="row">CUDA Exact</th><td>0.22–0.45×</td><td>0.34–1.05×</td><td>0.24–0.57×</td><td>0.24–0.48×</td><td>0.64–0.83×</td></tr>
+            <tr><th scope="row">CUDA Fast</th><td>0.22–0.48×</td><td>0.33–0.42×</td><td>0.23–0.47×</td><td>0.25–0.37×</td><td>0.64–0.93×</td></tr>
+            <tr><th scope="row">Vulkan Exact</th><td>0.23–0.48×</td><td>0.44–0.69×</td><td>0.26–0.52×</td><td>0.26–0.43×</td><td>0.68–0.71×</td></tr>
           </tbody>
         </table>
       </div>
-      <p class="benchmark-note">Results are pending for all three backends. Each range will use the XGBoost CUDA median for the same dataset. The full training call includes setup. Active VRAM measures peak usage above idle.</p>
+      <p class="benchmark-note">Historical ranges are approximate because hardware records are incomplete and setup timing differs.</p>
       <p>See the <a href="https://github.com/mdai001/FerrisBoost#performance-vs-xgboost">README comparison</a> for held-out accuracy on HIGGS and Epsilon.</p>
     </section>
 

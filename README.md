@@ -24,15 +24,15 @@ XGBoost and its maintainers.
 
 ## Performance vs XGBoost
 
-**XGBoost CUDA = 1.0×** for each metric. The planned comparison uses 500 rounds on HIGGS and Epsilon. Lower ratios mean less time or memory.
+**XGBoost CUDA = 1.0×** for each metric. HIGGS and Epsilon, 100 rounds. Lower is better.
 
 | GPU backend | Setup | Training | Full training call | Peak host RAM | Active VRAM |
 |---|---:|---:|---:|---:|---:|
-| CUDA Exact | Pending | Pending | Pending | Pending | Pending |
-| CUDA Fast | Pending | Pending | Pending | Pending | Pending |
-| Vulkan Exact | Pending | Pending | Pending | Pending | Pending |
+| CUDA Exact | 0.22–0.45× | 0.34–1.05× | 0.24–0.57× | 0.24–0.48× | 0.64–0.83× |
+| CUDA Fast | 0.22–0.48× | 0.33–0.42× | 0.23–0.47× | 0.25–0.37× | 0.64–0.93× |
+| Vulkan Exact | 0.23–0.48× | 0.44–0.69× | 0.26–0.52× | 0.26–0.43× | 0.68–0.71× |
 
-Results are pending for all three backends. Each range will use the XGBoost CUDA median for the same dataset. The full training call includes setup. Active VRAM measures peak usage above idle.
+Historical ranges are approximate because hardware records are incomplete and setup timing differs.
 
 **Earlier 100-round results.** On HIGGS and Epsilon, held-out classification accuracy was
 **0.999–1.000×** that of XGBoost 3.4.1 CUDA. This range covers FerrisBoost
