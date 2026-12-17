@@ -16,6 +16,7 @@ XGBoost and its maintainers.
 ## Why FerrisBoost
 
 - **Direct file input.** Train from Parquet, CSV or CSV.gz without building a separate input matrix. See the [benchmark results](#performance-vs-xgboost).
+- **[XGBoost model compatibility](#xgboost-interchange).** Import and export compatible XGBoost `gbtree` JSON models, continue training from existing models, and run predictions without the XGBoost runtime.
 - **Parquet training cache.** For large datasets, set `cache_budget_bytes` to limit the in-memory feature cache and `cache_path` to reuse it across runs. [Multi-file training](#multi-file-training) covers lists, directories and globs.
 - **[GPU acceleration without CUDA](#vulkan-training-and-prediction).** Experimental Vulkan support lets you train and predict on compatible AMD, Intel and NVIDIA GPUs on Linux and Windows. You can combine GPUs from different vendors on one machine.
 - **Column-first streaming GPU training.** CUDA and Vulkan can train on datasets larger than GPU memory. FerrisBoost keeps column blocks on the GPU as memory allows and streams the rest as needed. Each selected GPU must have room for at least one column block and its working buffers.
