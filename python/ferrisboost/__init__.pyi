@@ -1,4 +1,4 @@
-from typing import Any, Callable, Iterable, Mapping, Sequence
+from typing import Any, Callable, ContextManager, Iterable, Mapping, Sequence
 
 from ._core import CustomMetric as CustomMetric
 from ._core import CustomObjective as CustomObjective
@@ -11,6 +11,7 @@ __version__: str
 
 def list_gpus() -> list[dict[str, str | None]]: ...
 def vulkan_devices() -> list[dict[str, Any]]: ...
+def vulkan_training_session() -> ContextManager[None]: ...
 
 def train(
     params: Mapping[str, Any],
@@ -89,7 +90,10 @@ def train(
     tweedie_variance_power (default 1.5, in [1, 2)), huber_slope (default 1,
     non-zero) and quantile_alpha (required for reg:quantileerror: a quantile in
     [0, 1], or an ascending list of quantiles for one multi-output model with
-    one tree per quantile per round; gpu_math="fast" is supported).
+    one tree per quantile per round).
+    Vulkan supports only gpu_math="exact". Only CUDA supports gpu_math="fast".
+    device_quantize=True requires support on each selected Vulkan GPU
+    and max_depth from 0 through 14. Columns can stream in blocks.
     Other regularization parameters follow XGBoost: alpha (alias
     reg_alpha), max_delta_step (count:poisson defaults to 0.7 when unset) and
     scale_pos_weight (binary:logistic, reg:squarederror, reg:gamma only).

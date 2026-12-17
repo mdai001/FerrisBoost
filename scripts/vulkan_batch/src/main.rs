@@ -11,7 +11,14 @@ fn main() {
         // clear. Keep the default Naga initialization for every other shader.
         assert!(matches!(
             path.file_stem().and_then(|s| s.to_str()),
-            Some("batch" | "batch2" | "wide_batch256" | "wide_batch512" | "wide_batch1024")
+            Some(
+                "batch"
+                    | "batch2"
+                    | "batch2_root"
+                    | "wide_batch256"
+                    | "wide_batch512"
+                    | "wide_batch1024"
+            )
         ));
         let shared: Vec<_> = module
             .global_variables

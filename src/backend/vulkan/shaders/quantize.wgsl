@@ -7,7 +7,7 @@ struct Parameters {
     _padding: u32,
 }
 
-@group(0) @binding(0) var<storage, read> pairs: array<vec2<f32>>;
+@group(0) @binding(0) var<storage, read> pairs: array<vec2<u32>>;
 @group(0) @binding(1) var<storage, read> params: Parameters;
 @group(0) @binding(2) var<storage, read_write> fixed_words: array<u32>;
 @group(0) @binding(3) var<storage, read_write> summaries: array<u32>;
@@ -27,10 +27,18 @@ var<workgroup> nonzero_bits: array<atomic<u32>, 4>;
 // @quantize_convert
 // Encode round(abs(v) * scale) in signed i64 two's-complement form, with
 // ties away from zero to match Rust f64::round().
-fn quantized_words(value: f32, scale: f64) -> vec2<u32> {
-    let widened = f64(value);
-    let negative = widened < ZERO_F64;
-    let magnitude = abs(widened) * scale;
+fn quantized_words(bits: u32, scale: f64) -> vec2<u32> {
+    // Avoid converting a binary32 subnormal on devices that flush it to
+    // zero. Its integer significand times 2^-149 is normal in binary64.
+    let value = bits & 0x7fffffffu;
+    var widened: f64;
+    if value < 0x00800000u {
+        widened = f64(value) * 1.401298464324817e-45;
+    } else {
+        widened = f64(bitcast<f32>(value));
+    }
+    let negative = (bits >> 31u) != 0u;
+    let magnitude = widened * scale;
     let whole = floor(magnitude);
     let fraction = magnitude - whole;
     let rounded = whole + select(ZERO_F64, ONE_F64, fraction >= HALF_F64);

@@ -115,9 +115,9 @@ class Model:
         device="cpu" selects CPU scoring. device="cuda" selects CUDA ordinal 0
         and "cuda:N" selects ordinal N, even for a single row or small file batch.
         CUDA SHAP and leaf predictions support ordinal 0. Use device="vulkan" or
-        "vulkan:N[,M...]" for scores, margins or leaf indices. SHAP values
-        and interactions are unavailable on Vulkan. use_gpu=True conflicts
-        with CPU and Vulkan.
+        "vulkan:N[,M...]" for scores, margins, leaf indices, exact or approximate
+        contributions and exact SHAP interactions. use_gpu=True conflicts with
+        CPU and Vulkan.
 
         base_margin (XGBoost semantics) is a per-row starting raw margin that
         replaces the model's base_score: each row is base_margin plus its leaf
@@ -143,8 +143,9 @@ class Model:
         objective's transform). iteration_range=(begin, end) uses the half-open
         range of boosting rounds [begin, end) as XGBoost does (a multiclass round
         is num_class trees); end=0 means up to the last round, an out-of-range
-        value raises ValueError, begin == end gives base_score only, and it cannot
-        be combined with n_trees. predict_threads=0 selects auto CPU workers.
+        value raises ValueError, and (0, 0) uses every round. A valid (k, k)
+        with k > 0 uses only the starting margin. Do not combine iteration_range
+        with n_trees. predict_threads=0 selects auto CPU workers.
         use_gpu=True permits GPU 0 scoring in CUDA builds, with CPU selection
         for batches where GPU overhead is not worthwhile.
 
@@ -172,8 +173,8 @@ class Model:
         and Arrow integers, integer categories and dictionaries by their
         values), and pandas string categories and Arrow string dictionaries by
         their codes / indices. A column means the same from a file, pandas or
-        Arrow; NumPy input is always codes. use_gpu=True scores
-        models with categorical splits on the GPU too (bit-identical to the CPU).
+        Arrow. NumPy input always uses codes. CPU, CUDA and Vulkan support
+        prediction with categorical splits.
 
         strict_shape=True (XGBoost's strict_shape) makes the shape independent
         of the model type: the output-group axis is always present. Scores and
@@ -185,21 +186,22 @@ class Model:
         groups, 1). It reshapes the finished result (a view); pred_leaf needs
         n_trees to be a whole number of rounds.
 
-        Explanations (XGBoost 3.4.1 semantics; at most one per call, not
-        combinable with output_margin; n_trees and predict_threads apply; same
-        inputs as plain prediction). They run on the CPU, or on GPU 0 with
-        use_gpu=True (every call with rows, categorical splits and base_margin
-        included) with results bit-identical to the CPU, in bounded device
-        memory:
+        Combining explanation modes or using output_margin=True with an
+        explanation raises an error. Arrays and files support the same
+        tree ranges, missing values, categorical splits and base margins.
+        use_gpu=True runs explanations on CUDA device 0. Vulkan requires
+        every selected device to support the requested explanation.
+        F is the feature count. With strict_shape=False, multiple outputs add
+        a group axis after the row axis for contributions and interactions.
 
-        * pred_contribs=True: exact TreeSHAP in margin space, shape
-          (n, n_features + 1) with the bias last, or (n, num_class,
-          n_features + 1) for multiclass. Each row sums to the raw margin.
-        * approx_contribs=True (with pred_contribs): Saabas attribution
-          instead of TreeSHAP. Unsupported on Vulkan and with pred_interactions.
-        * pred_interactions=True: SHAP interaction values, shape
-          (n, n_features + 1, n_features + 1), multiclass adds a class axis
-          after the row axis. Memory is n * (n_features + 1) ** 2 floats.
+        * pred_contribs=True returns exact TreeSHAP values of shape
+          (n, F + 1). The last entry is the bias. Values sum to the raw margin.
+        * approx_contribs=True with pred_contribs=True selects Saabas
+          contributions. Combining it with pred_interactions=True raises an error.
+        * pred_interactions=True returns exact SHAP interactions of shape
+          (n, F + 1, F + 1). The full result needs n * groups * (F + 1) ** 2
+          float32 values in host memory. Vulkan batches rows and raises an
+          error if a selected device cannot fit even one row.
         * pred_leaf=True: float32 node index of the leaf reached in each
           tree, shape (n, n_trees).
         """
@@ -240,9 +242,9 @@ class Model:
         models and multi-quantile models write columns {prediction_column}_0,
         {prediction_column}_1, ... (multi:softprob, output_margin=True, or one
         column per quantile) or one class-index column (multi:softmax). Every
-        output streams in bounded batches. File-based margins are read separately.
-        missing has
-        the same meaning as in predict. base_margin names the file column(s) holding
+        output streams in bounded batches. Vulkan reads starting margins with
+        each batch. CPU and CUDA read the complete margin columns first.
+        missing has the same meaning as in predict. base_margin names the file column(s) holding
         the per-row starting margin (see predict). device defaults to CPU and accepts
         the same explicit CUDA and Vulkan selectors as predict.
         """
@@ -294,6 +296,9 @@ def train_dense(
 ) -> Model:
     """Train a dense model; early stopping needs evals and retains all trained trees.
 
+    Vulkan supports only gpu_math="exact". Fast mode is CUDA-only.
+    See ferrisboost.train for the Vulkan requirements of device_quantize=True.
+
     params["_feature_types"] is an optional list of bools (True = categorical,
     one per feature); ferrisboost.train fills it from feature_types and dtypes.
     """
@@ -340,5 +345,14 @@ def train_file(
     eval_start_margins: Sequence[NDArray[np.float32] | None] | None = ...,
     prior_model: Model | None = ...,
 ) -> Model:
-    """Train from files; early stopping needs evals and retains all trained trees."""
+    """Train from files. Early stopping needs evals and retains all trained trees.
+
+    Vulkan supports only gpu_math="exact". Fast mode is CUDA-only.
+    device_quantize=True supports streamed columns
+    on compatible Vulkan GPUs at depths 0 through 14. See ferrisboost.train.
+    """
     ...
+
+
+class _VulkanTrainingSession:
+    def close(self) -> None: ...

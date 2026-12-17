@@ -1,8 +1,8 @@
 # Vulkan compute shaders
 
-The Rust extension embeds the adjacent SPIR-V files at build time. The WGSL
-in this directory is the source for those files. The Python experiments
-predate this backend and are excluded from wheels.
+The Rust library includes prebuilt SPIR-V. Using FerrisBoost requires no
+shader compiler. The commands below are for contributors working from the
+full repository checkout. The crate archive omits the build scripts.
 
 Rebuild from this directory with Naga CLI 31.0.1 and SPIR-V 1.3. Run the
 compiler on a changed source and compare the output before replacing its
@@ -16,10 +16,10 @@ naga --spirv-version 1.3 root_rows.wgsl "$out/root_rows.spv"
 cmp root_rows.spv "$out/root_rows.spv"
 ```
 
-The training histogram sources share the atomic operations in this directory.
-The generator also builds the dense streaming scorer and the row-sampling
-pipelines. Assemble the variants together from the repository root. Python is only used to
-regenerate the embedded SPIR-V when changing a shader.
+Use the repository generator for assembled shaders and their variants,
+including scoring, traversal and sampling. Run it from the repository root
+with Python, Naga and Cargo available. It invokes the checked-in Cargo helper
+for batch variants. Compare the generated files before replacing any binaries.
 
 ```sh
 out=$(mktemp -d)

@@ -174,7 +174,7 @@ fn rule() -> &'static Rule {
 }
 
 /// The quadrature nodes then weights, as the 16 floats the device kernels read.
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "vulkan"))]
 pub(crate) fn rule_values() -> [f32; 2 * POINTS] {
     let r = rule();
     let mut out = [0.0f32; 2 * POINTS];
@@ -560,13 +560,13 @@ impl<'a> Explainer<'a> {
     }
 
     /// Margin-space base score of each output group.
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "vulkan"))]
     pub(crate) fn group_bias(&self) -> &[f32] {
         &self.group_bias
     }
 
     /// Cover-weighted root mean of each group (the exact-SHAP bias term).
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "vulkan"))]
     pub(crate) fn group_root_mean(&self) -> &[f32] {
         &self.group_root_mean
     }

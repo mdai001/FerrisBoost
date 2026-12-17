@@ -103,8 +103,9 @@ impl Basic {
     }
 
     /// Build one histogram for each (row selection, output histogram) pair.
-    /// `width` is the bin code width in bytes (one or two); the row count is
-    /// `pairs.len()`. Each bin contains two exact 64-bit integer sums;
+    /// `width` is the bin code width in bytes (one or two). When supplied,
+    /// `device_pairs` replaces the host slice and gives the full column stride
+    /// in rows, including rows outside the selection. Each bin holds two i64 sums;
     /// empty selections produce zero histograms without a dispatch.
     pub(crate) fn build(
         &mut self,
@@ -113,6 +114,7 @@ impl Basic {
         offsets: &[u32],
         pairs: &[GradPairFixed],
         targets: &mut [(&[RowId], &mut [GradPairFixed])],
+        device_pairs: Option<(&Buffer, usize)>,
     ) -> Result<()> {
         ensure!(
             !offsets.is_empty() && offsets[0] == 0,
@@ -128,11 +130,11 @@ impl Basic {
             width == 1 || width == 2,
             "bin width must be one or two bytes"
         );
+        let rows_count = device_pairs.map_or(pairs.len(), |(_, rows)| rows);
         ensure!(
-            features <= U32_MAX && pairs.len() <= U32_MAX,
+            features <= U32_MAX && rows_count <= U32_MAX,
             "Vulkan histogram dimensions exceed u32"
         );
-        let rows_count = pairs.len();
         let cell_count = rows_count
             .checked_mul(features)
             .context("bin size overflow")?;
@@ -141,7 +143,7 @@ impl Basic {
                 == cell_count
                     .checked_mul(width)
                     .context("bin byte size overflow")?,
-            "packed bins must contain width × feature_count × bin_bytes"
+            "packed bins must contain rows × features × bin width bytes"
         );
         ensure!(
             offsets
@@ -159,9 +161,26 @@ impl Basic {
                 "selected row outside histogram input"
             );
         }
+        let pair_bytes = rows_count
+            .checked_mul(std::mem::size_of::<GradPairFixed>())
+            .context("Vulkan gradient buffer size overflow")?;
+        let pairs_buf = if let Some((buffer, _)) = device_pairs {
+            ensure!(
+                buffer.size >= pair_bytes && buffer.size <= self.gpu.max_range,
+                "invalid Vulkan gradient buffer"
+            );
+            // The producer already owns and accounts for this allocation.
+            // Release any upload scratch before reserving the other buffers.
+            self.pairs = None;
+            buffer
+        } else {
+            Self::reserve(&self.gpu, &mut self.pairs, pair_bytes, false)?;
+            let buffer = Self::get(&self.pairs)?;
+            buffer.write(0, cast_slice(GradPairFixed::flatten(pairs)))?;
+            buffer
+        };
         Self::reserve(&self.gpu, &mut self.bins, bins.len(), false)?;
         Self::reserve(&self.gpu, &mut self.offsets, offsets.len() * 4, false)?;
-        Self::reserve(&self.gpu, &mut self.pairs, pairs.len() * 16, false)?;
         let max_selected = targets
             .iter()
             .map(|(rows, _)| rows.len())
@@ -177,16 +196,14 @@ impl Basic {
             n_bins.checked_mul(16).context("histogram overflow")?,
             false,
         )?;
-        let (bins_buf, offsets_buf, pairs_buf, sel_buf, hist_buf) = (
+        let (bins_buf, offsets_buf, sel_buf, hist_buf) = (
             Self::get(&self.bins)?,
             Self::get(&self.offsets)?,
-            Self::get(&self.pairs)?,
             Self::get(&self.selection)?,
             Self::get(&self.hist)?,
         );
         bins_buf.write(0, bins)?;
         offsets_buf.write(0, cast_slice(offsets))?;
-        pairs_buf.write(0, cast_slice(GradPairFixed::flatten(pairs)))?;
         for (rows, output) in targets.iter_mut() {
             if n_bins == 0 {
                 continue;

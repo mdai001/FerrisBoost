@@ -1,4 +1,4 @@
-// Requires shaderInt64. See Table::storage in table.rs. A zero result means
+// Requires shaderInt64. See Table::storage in margins.rs. A zero result means
 // the caller must use the host path. Both valid functions are strictly positive.
 struct ExpBlock {
     constant: i64,
@@ -55,15 +55,9 @@ fn lut_sigmoid_from_exp(e: u32) -> u32 {
     // Output significand is round(2^47 / d). An exact tie would require
     // (2q + 1)*d = 2^48, impossible for 2^23 <= d < 2^24.
     if d == hidden { return (127u - power) << 23u; }
-    var rem = hidden;
-    var q = 0u;
-    for (var step = 0u; step < 24u; step++) {
-        let twice = rem << 1u;
-        let take = twice >= d;
-        rem = select(twice, twice - d, take);
-        q = (q << 1u) | u32(take);
-    }
-    q += u32((rem << 1u) >= d);
+    // The numerator and normalized divisor fit in 48 and 24 bits.
+    // Adding floor(d / 2) is exact since the half-way case is impossible.
+    let q = u32(((u64(1) << 47u) + u64(d >> 1u)) / u64(d));
     return ((125u - power) << 23u) + q;
 }
 

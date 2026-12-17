@@ -27,8 +27,7 @@ pub enum PredictionAuthority {
     Device,
 }
 
-/// Row selection strategy. Gradient-based sampling operates on current
-/// derivatives on the host (CPU/CUDA exact) or device (CUDA fast).
+/// Row selection strategy. Gradient-based sampling uses the current derivatives.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SamplingMethod {
     #[default]
@@ -78,10 +77,10 @@ impl std::str::FromStr for GrowPolicy {
 /// GPU 目标函数数学模式。见 [`TrainParams::gpu_math`]。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum GpuMath {
-    /// CPU/GPU 模型逐字节相同。gradient 留在 host。
+    /// Default for CUDA and Vulkan. Uses CPU-compatible training semantics.
     #[default]
     Exact,
-    /// device 上算 objective;**不保证** CPU/GPU 逐字节相同。
+    /// CUDA only. Models can differ from CPU and exact GPU training.
     Fast,
 }
 
@@ -112,7 +111,7 @@ const _: () = {
     assert!(std::mem::align_of::<GradPair>() == std::mem::align_of::<f32>());
 };
 
-#[cfg(any(feature = "cuda", feature = "python"))]
+#[cfg(any(feature = "cuda", feature = "vulkan"))]
 impl GradPair {
     pub(crate) fn flatten(pairs: &[Self]) -> &[f32] {
         // SAFETY: repr(C), and the size/alignment checks above exclude padding.
@@ -510,17 +509,13 @@ pub struct TrainParams {
     ///
     /// 所以 auto 的策略是**在安全预算内尽量多常驻**,而不是停在某个经验值。
     pub resident_blocks: Option<usize>,
-    /// 定点量化是否在 device 上做。`None` = 默认开。
+    /// Where to quantize gradients and Hessians. With `None`, CUDA enables
+    /// device quantization and Vulkan selects automatically. `Some(false)`
+    /// requests host quantization and is incompatible with CUDA Fast.
     ///
-    /// **它改变内存计划,所以才暴露成参数**(和 `hist_streams` 同一条判据):
-    /// 需要一份 f32 gpair 常驻 device,**+8 B/行**;HIGGS 上 O(行数) 部分从
-    /// 28.6 B/行 涨到 36.3 B/行,也就是**固定显存下能训练的最大行数少约 21%**。
-    ///
-    /// 换来的是:host 的 max 扫描 / 逐元素量化 / root_sum 扫描全部消失,
-    /// gpair H2D 减半(16 → 8 B/行),host 那份定点数组不再物化。
-    /// 实测 HIGGS **−27.1%**、wide **−5.5%**,host RSS 少约 160 MB。
-    ///
-    /// 显存吃紧、更看重「能装下多少数据」的场景可以显式关掉。
+    /// On Vulkan, `Some(true)` requires support on each GPU and `max_depth` from
+    /// 0 through 14, including root-only trees at depth 0. Training remains
+    /// exact and columns can stream if the row buffers and one working block fit.
     pub device_quantize: Option<bool>,
     /// 一次 GPU histogram launch 合并多少个 `Accumulate` 节点。`None` 按 16 个节点预留预算，压缩节约的空间可用于扩大批次。
     ///
@@ -539,45 +534,17 @@ pub struct TrainParams {
     /// Cache storage is included in the GPU memory plan. Unsupported paths
     /// and nodes beyond cache capacity retain the exact host fallback.
     pub gpu_split_cache: bool,
-    /// GPU streaming 可以使用的显存上限(字节)。`None` = 从运行时空闲显存推断。
+    /// Training buffer budget in bytes per selected GPU. Use a positive value
+    /// or leave `None` for automatic selection. Driver and prediction allocations
+    /// are outside this budget.
     ///
-    /// 语义是**「最多可以用到大约这么多」,不是「就分配这么多」**:它是一个
-    /// 安全上限,真正的块宽由**块数拐点**决定(实测 4~5 块),达到拐点之后
-    /// 不会因为预算还有余就继续加宽。
-    ///
-    /// 显式 `cols_per_block` 优先级更高,给了就完全关掉自动规划。
-    ///
-    /// **单位是字节。** 语义是「最多用到大约这么多」,不是「就分配这么多」。
-    ///
-    /// ✅ **已接通(2026-09-05)。** Python 侧公开暴露(`gpu_memory_budget`,
-    /// 正整数字节),路径入口在建 source 之前调用
-    /// `gpu_mem_plan::resolve_gpu_streaming_plan()`,把它作为可用显存传进去,
-    /// 并**夹到实际空闲显存**(`min(requested, free)`)—— 给的比卡上还多不会
-    /// 让规划器乐观。规划器再从中扣掉安全保留量
-    /// (`default_safety_reserve`:15% 或 512 MiB 取大者)。
-    ///
-    /// 实测(wide 10M×300,预算 1 GiB):规划器解出 8 列/块、38 个物理块、
-    /// **0 常驻 / 38 流式(pure streaming)**,估计峰值 479 MB;
-    /// 而不设预算时是 64 列/块、5 块、**全常驻**、估计峰值 4088 MB。
-    /// **公开参数确实改变执行模式。**
-    ///
-    /// ⚠️ **规划之后这个字段保存的是"生效值"**,不是原始请求值 ——
-    /// 运行时回显(`GPU_PATH gpu_mem_budget=`)读的就是它,
-    /// 这样日志里看到的就是真正约束了规划的那个数。
-    ///
-    /// ⚠️ **只影响自动规划。** 显式给了 `cols_per_block` 就完全绕开这次
-    /// 显存查询,预算也就不起作用。
+    /// Setting `cols_per_block` fixes the block width. The budget still applies.
+    /// CUDA reserves headroom and rejects layouts that exceed the usable budget.
+    /// Vulkan can stream column blocks when the full cache would exceed the budget.
     pub gpu_memory_budget: Option<usize>,
-    /// GPU 上目标函数数学的模式。默认 [`GpuMath::Exact`]。
-    ///
-    /// - [`GpuMath::Exact`]:当前行为。prediction D2H 回 host,gradient 在
-    ///   host 上算,gpair 再 H2D 回去 —— 换来 **CPU/GPU 模型逐字节相同**。
-    /// - [`GpuMath::Fast`]:prediction → gradient → quantization 全程留在
-    ///   device 上,用 CUDA 的 `expf`。**不保证 CPU/GPU 逐字节相同。**
-    ///
-    /// 它存在的目的不是单纯让 HIGGS 更快,而是**把「位精确契约的价钱」
-    /// 和「实现本身的差距」分开定价**:实测边界占 HIGGS 整轮 45%,
-    /// 而 FB 的 device 侧工作已经比 XGBoost 的整轮快约 33%。
+    /// [`GpuMath::Exact`] is the default and the only mode supported by Vulkan.
+    /// CUDA also supports [`GpuMath::Fast`] for eligible objectives. Custom
+    /// objectives compute derivatives on the host in either mode.
     pub gpu_math: GpuMath,
     pub seed: u64,
     /// XGBoost `monotone_constraints`,按**全局特征 id** 排列:`1` 递增、

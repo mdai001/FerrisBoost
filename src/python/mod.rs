@@ -30,6 +30,7 @@ mod margin;
 use crate::backend::vulkan as vulkan_hist;
 mod discovery;
 mod vulkan_predict;
+mod vulkan_session;
 
 fn on_off(flag: bool) -> &'static str {
     if flag {
@@ -364,7 +365,7 @@ fn resolve_blocking(
         None if cfg.vulkan.is_some()
             && cfg.requested_cols_per_block.is_none()
             && cfg.params.max_bin > 255
-            && (2..=10).contains(&cfg.params.max_depth)
+            && (2..=crate::types::MAX_DEPTH_LIMIT).contains(&cfg.params.max_depth)
             && n_rows.is_some() =>
         {
             // Batch several GPU tiles per physical column block so they can
@@ -621,8 +622,18 @@ fn refine_gpu_plan_for_source(
         {
             p = plan(Some(1))?;
         }
+        // Opening a mixed-width source can add physical blocks and bring
+        // staging slots back. Check the final plan against an explicit cap.
+        let usable = budget.saturating_sub(p.reserve);
+        if user.gpu_memory_budget.is_some() && p.estimated_peak > usable {
+            return Err(PyValueError::new_err(format!(
+                "opened column blocks need about {:.1} MiB of GPU memory, but gpu_memory_budget allows {:.1} MiB after reserve",
+                p.estimated_peak as f64 / 1048576.0,
+                usable as f64 / 1048576.0,
+            )));
+        }
         let floor = floor(&p);
-        if floor > budget.saturating_sub(p.reserve) {
+        if floor > usable {
             return Err(PyValueError::new_err(format!(
                 "the streaming configuration of these column blocks does not fit in GPU memory: \
                  needs about {:.1} MB, budget is only {:.1} MB (free {:.1} MB − reserve {:.1} MB); \
@@ -1513,9 +1524,10 @@ fn predict_files_to_parquet(
     header: bool,
     predict_threads: usize,
     missing: f32,
-    init: Option<&[f32]>,
+    margin: &margin::PredictMargin,
     backend: vulkan_predict::Device<'_>,
 ) -> PyResult<usize> {
+    let init = margin.values.as_deref();
     model
         .require_prediction_link(output_margin)
         .map_err(to_py_err)?;
@@ -1675,7 +1687,9 @@ fn predict_files_to_parquet(
             predict_worker_cap,
             cuda,
             None,
-            vulkan.as_ref(),
+            vulkan
+                .as_ref()
+                .map(|session| (session, margin.columns.as_slice())),
             |values| {
                 let columns = if column_names.len() == 1 {
                     vec![values]
@@ -2460,11 +2474,42 @@ impl PyModel {
         predict_worker_cap: usize,
         cuda: CudaPrediction,
         known_gpu_selection: Option<Option<usize>>,
-        vulkan: Option<&vulkan_predict::Session>,
+        vulkan: Option<(&vulkan_predict::Session, &[String])>,
         mut consume: impl FnMut(Vec<f32>) -> anyhow::Result<()>,
     ) -> anyhow::Result<usize> {
         let features = inference.canonical_features();
         let width = features.len();
+        if let Some((session, columns)) = vulkan {
+            use crate::vulkan::{stream_rows, FileMargins, FileOptions};
+            let options = FileOptions {
+                header,
+                ingest_threads: ingest_workers,
+                missing,
+                // Keep the reader's batch boundaries for Python link callbacks.
+                batch_rows: usize::MAX,
+                base_margin: if columns.is_empty() {
+                    FileMargins::Model
+                } else {
+                    FileMargins::Columns(columns)
+                },
+                ..Default::default()
+            };
+            let names = options.columns(&self.inner, resolved.format)?;
+            return stream_rows(
+                resolved,
+                &self.inner,
+                &names,
+                features,
+                options,
+                |data, rows, base| {
+                    let mut margins = session
+                        .margins_slice(data, rows, width, base)
+                        .map_err(to_py_err)?;
+                    let labels = self.transform_margins(&mut margins, output_margin)?;
+                    consume(labels.unwrap_or(margins))
+                },
+            );
+        }
         let outputs = self.inner.num_outputs();
         let work = self.prediction_work_per_row(upto);
         let mut offset = 0;
@@ -2497,12 +2542,7 @@ impl PyModel {
                 let ordinal = known_gpu_selection.unwrap_or_else(|| cuda.select(rows, width, work));
                 let workers =
                     resolved_predict_workers(predict_threads, predict_worker_cap, rows, work);
-                let mut margins = if let Some(session) = vulkan {
-                    Python::attach(|py| -> PyResult<_> {
-                        let matrix = PyArray1::from_slice(py, data).reshape([rows, width])?;
-                        session.margins(py, &matrix, batch_init)
-                    })?
-                } else if outputs > 1 {
+                let mut margins = if outputs > 1 {
                     score_multi_output_batch(
                         self, inference, upto, data, rows, ordinal, workers, batch_init,
                     )?
@@ -2553,7 +2593,7 @@ impl PyModel {
         cuda: CudaPrediction,
         missing: f32,
         init: Option<&[f32]>,
-        vulkan: Option<&vulkan_predict::Session>,
+        vulkan: Option<(&vulkan_predict::Session, &[String])>,
     ) -> PyResult<Bound<'py, PyAny>> {
         ensure_gpu_prediction_available(cuda.enabled())?;
         let resolved = crate::source::input::resolve(&path_specs)
@@ -2747,14 +2787,20 @@ impl PyModel {
     /// Use device="cuda" or "cuda:N" to score every batch on CUDA ordinal 0
     /// or N. With no device, use_gpu=True retains automatic CPU/CUDA selection.
     /// CUDA SHAP and leaf predictions currently support ordinal 0.
-    /// Vulkan selectors support scores, margins and leaf indices.
-    /// 预测。`data` 可以是:
+    /// Vulkan selectors support scores, raw margins, leaf indices, exact
+    /// and approximate SHAP contributions, and exact SHAP interactions.
     ///
-    /// * 文件路径 / 路径列表 / 目录 / glob —— 走 Rust 的文件路径,
-    ///   按模型 schema 绑列(**产品的主路径**);
-    /// * 二维 f32 numpy 数组 —— 仍然支持,小数据方便。
+    /// Pass a two-dimensional float32 NumPy array, a file path, a list of
+    /// paths, a directory or a glob. File columns follow the model schema.
     ///
-    /// 两条都返回一维 `numpy.ndarray`。
+    /// The returned NumPy array has one row per input row. With strict_shape=True,
+    /// scores and margins have shape (rows, outputs), contributions have shape
+    /// (rows, groups, features + 1), interactions have shape
+    /// (rows, groups, features + 1, features + 1), and leaf indices have shape
+    /// (rows, rounds, groups, 1). For multi:softmax, scores have one column
+    /// and raw margins have one column per class. By default, single-output
+    /// scores and margins are one-dimensional, explanations omit a singleton
+    /// group axis, and leaf indices have shape (rows, trees).
     #[allow(clippy::too_many_arguments)] // Public Python keyword API must remain unchanged.
     fn predict<'py>(
         &self,
@@ -2805,13 +2851,6 @@ impl PyModel {
             return self.strict_shaped(out, request);
         }
         let backend = vulkan_predict::device(device, use_gpu)?;
-        if matches!(backend, vulkan_predict::Device::Vulkan(_))
-            && (pred_contribs || approx_contribs || pred_interactions)
-        {
-            return Err(pyo3::exceptions::PyNotImplementedError::new_err(
-                "Vulkan prediction does not support SHAP contributions or interactions",
-            ));
-        }
         // `missing` (XGBoost semantics): feature values equal to it score as
         // NaN. Array-likes are normalized (and the sentinel mapped) here, once,
         // so every branch below sees a plain f32 matrix; file inputs carry the
@@ -2850,17 +2889,23 @@ impl PyModel {
                 }
             }
         }
-        // `base_margin` (XGBoost semantics): a per-row starting margin that
-        // replaces the model's intercept. Resolved once into row-major
-        // `rows x num_outputs` values; every path below consumes the same slice.
-        let margin_values: Option<Vec<f32>> = match base_margin {
-            Some(bm) if !bm.is_none() => Some(self.resolve_predict_margin(py, data, bm, header)?),
-            _ => None,
+        let explain = explain::ExplainRequest {
+            contribs: pred_contribs,
+            approx: approx_contribs,
+            interactions: pred_interactions,
+            leaf: pred_leaf,
         };
-        let init = margin_values.as_deref();
-        let (cuda, leaf_device) = match backend {
+        let margin = self.resolve_predict_margin(
+            py,
+            data,
+            base_margin,
+            header,
+            !explain.any() && matches!(backend, vulkan_predict::Device::Vulkan(_)),
+        )?;
+        let init = margin.values.as_deref();
+        let (cuda, vulkan_device) = match backend {
             vulkan_predict::Device::Cuda(cuda) => (cuda, None),
-            vulkan_predict::Device::Vulkan(selector) if pred_leaf => {
+            vulkan_predict::Device::Vulkan(selector) if explain.any() => {
                 (CudaPrediction::Legacy(false), Some(selector))
             }
             vulkan_predict::Device::Vulkan(selector) => {
@@ -2874,18 +2919,9 @@ impl PyModel {
                     header,
                     predict_threads,
                     missing,
-                    init,
+                    &margin,
                 );
             }
-        };
-        // SHAP contributions / interactions / leaf indices: on the CPU, or on
-        // the device with `use_gpu` (same values bit for bit). Single code path
-        // for all objectives and inputs.
-        let explain = explain::ExplainRequest {
-            contribs: pred_contribs,
-            approx: approx_contribs,
-            interactions: pred_interactions,
-            leaf: pred_leaf,
         };
         if explain.any() {
             if let CudaPrediction::Explicit(ordinal) = cuda {
@@ -2906,7 +2942,7 @@ impl PyModel {
                 cuda.enabled(),
                 missing,
                 init,
-                leaf_device,
+                vulkan_device,
             );
         }
         ensure_gpu_prediction_available(cuda.enabled())?;
@@ -3055,14 +3091,13 @@ impl PyModel {
                     "predict_to_parquet only accepts a file path, a list of paths, a directory or a glob",
                 )
             })?;
-            // A per-row starting margin is read from file column(s) next to the features.
-            let margin_values: Option<Vec<f32>> = match base_margin {
-                Some(bm) if !bm.is_none() => {
-                    Some(self.resolve_predict_margin(py, data, bm, header)?)
-                }
-                _ => None,
-            };
-            let init = margin_values.as_deref();
+            let margin = self.resolve_predict_margin(
+                py,
+                data,
+                base_margin,
+                header,
+                matches!(backend, vulkan_predict::Device::Vulkan(_)),
+            )?;
             predict_files_to_parquet(
                 self,
                 py,
@@ -3074,7 +3109,7 @@ impl PyModel {
                 header,
                 predict_threads,
                 missing,
-                init,
+                &margin,
                 backend,
             )
         })
@@ -3385,6 +3420,7 @@ enum MetricSpec {
 }
 
 struct Parsed {
+    session: Option<vulkan_session::Fit>,
     vulkan: Option<String>,
     params: TrainParams,
     grow_policy: crate::types::GrowPolicy,
@@ -3601,8 +3637,10 @@ impl Parsed {
     /// 组装 TrainConfig,同时返回 early stopping 的方向(看最后一个 metric)。
     fn train_config(
         &self,
+        py: Python<'_>,
         training_rows: usize,
         feature_count: usize,
+        waiting: Option<&(dyn Fn() -> bool + Sync)>,
     ) -> PyResult<(TrainConfig, bool)> {
         let mut cfg = TrainConfig {
             base_score: self.base_score,
@@ -3613,21 +3651,33 @@ impl Parsed {
         if let Some(selector) = &self.vulkan {
             if self.params.gpu_math == crate::types::GpuMath::Fast {
                 return Err(PyValueError::new_err(
-                    "Vulkan training supports gpu_math=exact",
+                    "Vulkan supports only gpu_math='exact'. Use CUDA for gpu_math='fast'",
                 ));
             }
-            if self.params.device_quantize == Some(true) {
-                return Err(PyValueError::new_err("device_quantize=True requires CUDA"));
-            }
-            let (backend, budget) = vulkan_hist::VulkanHist::new(
-                selector,
-                self.params.max_depth,
-                &self.params,
-                training_rows,
-                feature_count,
-            )
-            .map_err(to_py_err)?;
+            let (mut backend, budget) = py
+                .detach(|| {
+                    vulkan_hist::VulkanHist::new_with_device(
+                        selector,
+                        cfg.params.max_depth,
+                        &cfg.params,
+                        training_rows,
+                        feature_count,
+                        |info, budget, capacity, auto_blocks| match &self.session {
+                            Some(session) => session.open(info, budget, capacity, auto_blocks),
+                            None => {
+                                vulkan_hist::gpu::Gpu::training(info, budget, capacity, auto_blocks)
+                            }
+                        },
+                    )
+                })
+                .map_err(to_py_err)?;
             cfg.params.gpu_memory_budget = budget;
+            if let Some(waiting) = waiting {
+                let rounds = cfg.params.n_rounds;
+                py.detach(|| {
+                    backend.prepare_logistic(training_rows, feature_count, rounds, waiting)
+                });
+            }
             cfg.histogram_backend = Some(Box::new(backend));
         }
         if let Some(descriptor) = &self.custom_objective {
@@ -3845,6 +3895,14 @@ fn parse_params(d: &Bound<'_, PyDict>) -> PyResult<Parsed> {
         .validate_params()
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
     let parsed = Parsed {
+        session: d
+            .get_item("_vulkan_session")?
+            .map(|value| {
+                value
+                    .extract::<PyRef<'_, vulkan_session::Session>>()?
+                    .begin()
+            })
+            .transpose()?,
         vulkan: requested_device
             .as_ref()
             .filter(|d| *d == "vulkan" || d.starts_with("vulkan:"))
@@ -4019,6 +4077,32 @@ fn raise_callback_error(slot: &Mutex<Option<PyErr>>) -> PyResult<()> {
         Some(e) => Err(e),
         None => Ok(()),
     }
+}
+
+// A backend may wait for device cleanup when its last reference goes away.
+// Release it outside the GIL on both success and failure, before reporting
+// TRAIN or returning the model. Callback exceptions retain precedence.
+fn finish_fit(
+    py: Python<'_>,
+    cfg: &mut TrainConfig,
+    session: Option<&vulkan_session::Fit>,
+    result: anyhow::Result<Model>,
+    callback_error: &Mutex<Option<PyErr>>,
+) -> PyResult<Model> {
+    let callback = raise_callback_error(callback_error);
+    let cleanup = if let Some(backend) = cfg.histogram_backend.take() {
+        let success = result.is_ok() && callback.is_ok();
+        py.detach(move || {
+            drop(backend);
+            session.map_or(Ok(()), |scope| scope.finish(success))
+        })
+    } else {
+        Ok(())
+    };
+    callback?;
+    let model = result.map_err(to_py_err)?;
+    cleanup.map_err(to_py_err)?;
+    Ok(model)
 }
 
 fn build_callbacks(
@@ -4618,7 +4702,7 @@ fn train_dense(
     let device = cfg.device;
     // Dense adapters pass optional schema names; resolve native constraints once.
     cfg.resolve_monotone(n_features, feature_names.as_deref().unwrap_or(&[]))?;
-    let (mut train_cfg, lower_is_better) = cfg.train_config(n_rows, n_features)?;
+    let (mut train_cfg, lower_is_better) = cfg.train_config(py, n_rows, n_features, None)?;
     train_cfg.label_upper_bound = upper;
     train_cfg.eval_upper_bounds = eval_upper;
     let k_out = train_cfg.objective.num_outputs();
@@ -4691,34 +4775,33 @@ fn train_dense(
     // 训练期间放掉 GIL:不然调用方的其它线程全被卡住。
     // 用户回调进 Python 时会自己重新拿(见 PyCallback)。
     let train_started = std::time::Instant::now();
-    let model = py
-        .detach(|| match device {
-            #[cfg(feature = "cuda")]
-            Some(ord) => crate::train::train_gpu_weighted_with_grow_policy(
-                ord,
-                train_source,
-                &labels,
-                weights.as_deref(),
-                &evals_ref,
-                &train_cfg,
-                &mut cbs,
-                &Local,
-                cfg.grow_policy,
-            ),
-            #[cfg(not(feature = "cuda"))]
-            Some(_) => Err(anyhow::anyhow!("this build has no CUDA support")),
-            None => train_weighted_with_grow_policy(
-                train_source,
-                &labels,
-                weights.as_deref(),
-                &evals_ref,
-                &train_cfg,
-                &mut cbs,
-                &Local,
-                cfg.grow_policy,
-            ),
-        })
-        .map_err(to_py_err)?;
+    let model = py.detach(|| match device {
+        #[cfg(feature = "cuda")]
+        Some(ord) => crate::train::train_gpu_weighted_with_grow_policy(
+            ord,
+            train_source,
+            &labels,
+            weights.as_deref(),
+            &evals_ref,
+            &train_cfg,
+            &mut cbs,
+            &Local,
+            cfg.grow_policy,
+        ),
+        #[cfg(not(feature = "cuda"))]
+        Some(_) => Err(anyhow::anyhow!("this build has no CUDA support")),
+        None => train_weighted_with_grow_policy(
+            train_source,
+            &labels,
+            weights.as_deref(),
+            &evals_ref,
+            &train_cfg,
+            &mut cbs,
+            &Local,
+            cfg.grow_policy,
+        ),
+    });
+    let model = finish_fit(py, &mut train_cfg, cfg.session.as_ref(), model, &cb_error)?;
     if !cfg.quiet {
         eprintln!(
             "TRAIN backend={} trees={} seconds={:.3}",
@@ -4732,8 +4815,6 @@ fn train_dense(
         );
     }
 
-    // 回调里抛的异常在这儿冒出来
-    raise_callback_error(&cb_error)?;
     // numpy 入口没有列名 —— 位置模式;pandas / pyarrow 入口带列名 —— 命名模式
     // (get_score / feature_importances_ 用真名,按文件 / DataFrame 预测按列名绑定)。
     let feature_names = match feature_names {
@@ -5114,18 +5195,19 @@ fn train_file(
     // 走 numpy 那条路等于先在 Python 里把整份数据物化一遍,
     // streaming / 部分列读 / colsample 的 I/O 削减 / 显存规划全都用不上。
     // ⚠️ A GPU source without a pre-open row count (CSV / CSV.gz) plans after
-    // the reader's first pass: that pass counts the exact aggregate rows of all
+    // the reader's first pass. That pass counts the exact aggregate rows of all
     // files while it builds the cuts, and the block width is only needed by the
     // second pass, which builds the blocks. The same planner then solves block
     // width, streams, residency and the effective budget as for a source with a
     // pre-open count, so equivalent CSV and Parquet input get the same plan.
     // This seam dispatches on the capability (`n_rows_peek`), never on the
     // format name. An explicit cols_per_block is honored by the planner itself.
-    let deferred_gpu_plan = match (n_rows_peek, cfg.device) {
-        #[cfg(feature = "cuda")]
-        (None, Some(_)) => true,
-        _ => false,
-    };
+    // Vulkan also needs the aggregate row count to size each column
+    // against storage-buffer range and budget. Reuse the reader's first
+    // pass, including for compressed shards. A manual width is final.
+    let deferred_gpu_plan = n_rows_peek.is_none()
+        && ((cfg!(feature = "cuda") && cfg.device.is_some())
+            || (cfg.vulkan.is_some() && cfg.requested_cols_per_block.is_none()));
     let user_gpu = user_gpu_geometry(&cfg);
     if !deferred_gpu_plan {
         let plan = resolve_blocking(&cfg, n_features, n_rows_peek, dictionary_input)?;
@@ -5133,20 +5215,20 @@ fn train_file(
         // 规划器解出来的几何是权威的(见 `BlockingPlan`)。
         apply_resolved_geometry(&mut cfg, &plan);
     }
-    // Ingest concurrency is fixed before the first pass. A deferred width is
-    // not known yet: bound the work by the narrowest geometry (one column per
-    // block); CPU and memory limits still apply.
-    let ingest_threads = resolved_ingest_workers(
-        cfg.ingest_threads,
-        fmt,
-        &paths,
-        n_features,
-        if deferred_gpu_plan {
-            1
-        } else {
-            cfg.params.cols_per_block
-        },
-    );
+    // A single Parquet row group can still feed several column readers.
+    // Count those tasks before applying the ingest CPU and memory limits.
+    // This width is only a work estimate, never the cache or GPU layout.
+    let ingest_width = if deferred_gpu_plan {
+        1
+    } else if fmt == "parquet" && paths.len() == 1 {
+        let rows = n_rows_peek.unwrap_or_default() as usize;
+        let width = parquet_source::quantize_chunk_width(rows, n_features, 1, n_features);
+        cfg.params.cols_per_block.min(width)
+    } else {
+        cfg.params.cols_per_block
+    };
+    let ingest_threads =
+        resolved_ingest_workers(cfg.ingest_threads, fmt, &paths, n_features, ingest_width);
     let ingest_reporter = IngestReporter::start(
         cfg.quiet,
         fmt,
@@ -5340,9 +5422,9 @@ fn train_file(
         let names = parquet_source::feature_names_of(&paths[0], targets).map_err(to_py_err)?;
         cfg.resolve_monotone(n_features, &names)?;
         margin::continued_feature_names(prior_model.as_deref(), names.clone())?;
-        let prepare = || -> PyResult<_> {
+        let prepare = |waiting: Option<&(dyn Fn() -> bool + Sync)>| -> PyResult<_> {
             let (mut train_cfg, lower_is_better) =
-                cfg.train_config(n_rows_peek.unwrap_or(0) as usize, n_features)?;
+                cfg.train_config(py, n_rows_peek.unwrap_or(0) as usize, n_features, waiting)?;
             train_cfg.prior_model = prior_model.as_ref().map(|p| p.inner.clone());
             let callbacks = build_callbacks(
                 lower_is_better,
@@ -5384,12 +5466,41 @@ fn train_file(
         let overlap = cfg.vulkan.is_some()
             && persistent_cache_path.is_none()
             && ingest_threads > 1
-            && cfg.params.gpu_math != crate::types::GpuMath::Fast
-            && cfg.params.device_quantize != Some(true);
+            && cfg.params.gpu_math != crate::types::GpuMath::Fast;
         let ((mut train_cfg, callbacks), opened) = if overlap {
             std::thread::scope(|scope| -> PyResult<_> {
                 let reader = std::thread::Builder::new().spawn_scoped(scope, &open);
-                let setup = prepare();
+                // The waiting caller may prepare exact sigmoid coefficients
+                // on a spare CPU. Do not add a worker, delay a finished reader,
+                // or assume the host table makes a fit eligible for residency.
+                let waiting = || reader.as_ref().is_ok_and(|h| !h.is_finished());
+                let prepare_table = cache_budget_bytes.is_none()
+                    && evals.is_none_or(|sets| sets.is_empty())
+                    && !dictionary_input
+                    && !cfg.categorical.iter().any(|&cat| cat)
+                    && !crate::train::has_gradient_weights(
+                        cfg.objective,
+                        cfg.weighted,
+                        cfg.params.scale_pos_weight,
+                    )
+                    && cfg.grow_policy == crate::types::GrowPolicy::Depthwise
+                    && cfg.params.alpha == 0.0
+                    && cfg.params.max_delta_step == 0.0
+                    && !cfg.params.has_monotone()
+                    && !cfg.params.needs_node_feature_masks()
+                    && cfg.params.max_bin <= 255
+                    && cfg.custom_objective.is_none()
+                    && matches!(
+                        cfg.objective,
+                        Objective::Logistic
+                            | Objective::LogisticRegression
+                            | Objective::LogisticRaw
+                    )
+                    && cfg.params.sampling_method == crate::types::SamplingMethod::Uniform
+                    && (1..=8).contains(&cfg.params.max_depth)
+                    && n_features <= width.saturating_mul(2)
+                    && std::thread::available_parallelism().is_ok_and(|n| n.get() > ingest_threads);
+                let setup = prepare(if prepare_table { Some(&waiting) } else { None });
                 let result = match reader {
                     Ok(handle) => handle
                         .join()
@@ -5399,7 +5510,7 @@ fn train_file(
                 Ok((setup?, result))
             })?
         } else {
-            (prepare()?, open())
+            (prepare(None)?, open())
         };
         let Callbacks {
             list: mut cbs,
@@ -5539,34 +5650,33 @@ fn train_file(
             );
         }
         let train_started = std::time::Instant::now();
-        let model = py
-            .detach(|| match device {
-                #[cfg(feature = "cuda")]
-                Some(ord) => crate::train::train_gpu_weighted_with_grow_policy(
-                    ord,
-                    training.source,
-                    &labels,
-                    weights.as_deref(),
-                    &evals_ref,
-                    &train_cfg,
-                    &mut cbs,
-                    &Local,
-                    cfg.grow_policy,
-                ),
-                #[cfg(not(feature = "cuda"))]
-                Some(_) => Err(anyhow::anyhow!("this build has no CUDA support")),
-                None => train_weighted_with_grow_policy(
-                    training.source,
-                    &labels,
-                    weights.as_deref(),
-                    &evals_ref,
-                    &train_cfg,
-                    &mut cbs,
-                    &Local,
-                    cfg.grow_policy,
-                ),
-            })
-            .map_err(to_py_err)?;
+        let model = py.detach(|| match device {
+            #[cfg(feature = "cuda")]
+            Some(ord) => crate::train::train_gpu_weighted_with_grow_policy(
+                ord,
+                training.source,
+                &labels,
+                weights.as_deref(),
+                &evals_ref,
+                &train_cfg,
+                &mut cbs,
+                &Local,
+                cfg.grow_policy,
+            ),
+            #[cfg(not(feature = "cuda"))]
+            Some(_) => Err(anyhow::anyhow!("this build has no CUDA support")),
+            None => train_weighted_with_grow_policy(
+                training.source,
+                &labels,
+                weights.as_deref(),
+                &evals_ref,
+                &train_cfg,
+                &mut cbs,
+                &Local,
+                cfg.grow_policy,
+            ),
+        });
+        let model = finish_fit(py, &mut train_cfg, cfg.session.as_ref(), model, &cb_error)?;
         if !cfg.quiet {
             eprintln!(
                 "TRAIN backend={} trees={} seconds={:.3}",
@@ -5579,7 +5689,6 @@ fn train_file(
                 overall_started.elapsed().as_secs_f64()
             );
         }
-        raise_callback_error(&cb_error)?;
         // 命名模式:列名取自 parquet schema,标签列已排除(分支开头已读出)。
         let names = margin::continued_feature_names(prior_model.as_deref(), names)?;
         return Ok(finish(
@@ -5606,7 +5715,7 @@ fn train_file(
     };
     // A deferred GPU plan (CSV) is resolved inside the reader's first pass, and
     // fast ranking is planned for the real query groups, so read the ids first.
-    if train_qid.is_none() && deferred_gpu_plan {
+    if train_qid.is_none() && deferred_gpu_plan && cfg.device.is_some() {
         train_qid = read_qid_paths(&paths)?;
         if let Some(ids) = &train_qid {
             cfg.group_ptr = Some(crate::rank::group_ptr_from_qid(ids).map_err(to_py_err)?);
@@ -5673,7 +5782,8 @@ fn train_file(
     }
     cfg.resolve_monotone(n_features, &ds.feature_names)?;
     margin::continued_feature_names(prior_model.as_deref(), ds.feature_names.clone())?;
-    let (mut train_cfg, lower_is_better) = cfg.train_config(ds.source.n_rows(), n_features)?;
+    let (mut train_cfg, lower_is_better) =
+        cfg.train_config(py, ds.source.n_rows(), n_features, None)?;
     train_cfg.prior_model = prior_model.as_ref().map(|p| p.inner.clone());
     if let Some(upper_name) = label_upper_owned.as_deref() {
         let upper = margin::read_bound_column(&resolved, upper_name, header)
@@ -5777,34 +5887,33 @@ fn train_file(
     }
     let train_started = std::time::Instant::now();
 
-    let model = py
-        .detach(|| match device {
-            #[cfg(feature = "cuda")]
-            Some(ord) => crate::train::train_gpu_weighted_with_grow_policy(
-                ord,
-                training.source,
-                &ds.labels,
-                ds_weights.as_deref(),
-                &evals_ref,
-                &train_cfg,
-                &mut cbs,
-                &Local,
-                cfg.grow_policy,
-            ),
-            #[cfg(not(feature = "cuda"))]
-            Some(_) => Err(anyhow::anyhow!("this build has no CUDA support")),
-            None => train_weighted_with_grow_policy(
-                training.source,
-                &ds.labels,
-                ds_weights.as_deref(),
-                &evals_ref,
-                &train_cfg,
-                &mut cbs,
-                &Local,
-                cfg.grow_policy,
-            ),
-        })
-        .map_err(to_py_err)?;
+    let model = py.detach(|| match device {
+        #[cfg(feature = "cuda")]
+        Some(ord) => crate::train::train_gpu_weighted_with_grow_policy(
+            ord,
+            training.source,
+            &ds.labels,
+            ds_weights.as_deref(),
+            &evals_ref,
+            &train_cfg,
+            &mut cbs,
+            &Local,
+            cfg.grow_policy,
+        ),
+        #[cfg(not(feature = "cuda"))]
+        Some(_) => Err(anyhow::anyhow!("this build has no CUDA support")),
+        None => train_weighted_with_grow_policy(
+            training.source,
+            &ds.labels,
+            ds_weights.as_deref(),
+            &evals_ref,
+            &train_cfg,
+            &mut cbs,
+            &Local,
+            cfg.grow_policy,
+        ),
+    });
+    let model = finish_fit(py, &mut train_cfg, cfg.session.as_ref(), model, &cb_error)?;
     if !cfg.quiet {
         eprintln!(
             "TRAIN backend={} trees={} seconds={:.3}",
@@ -5817,7 +5926,6 @@ fn train_file(
             overall_started.elapsed().as_secs_f64()
         );
     }
-    raise_callback_error(&cb_error)?;
     let names = margin::continued_feature_names(prior_model.as_deref(), ds.feature_names.clone())?;
     Ok(finish(
         model,
@@ -5957,12 +6065,13 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(_drain_vulkan, m)?)?;
     m.add_function(wrap_pyfunction!(_gpu_work_unit, m)?)?;
     m.add_class::<PyModel>()?;
+    m.add_class::<vulkan_session::Session>()?;
     m.add_class::<crate::python_metric::PyCustomMetric>()?;
     m.add_class::<crate::python_objective::PyCustomObjective>()?;
     m.add_function(wrap_pyfunction!(rank_score, m)?)?;
     m.add_function(wrap_pyfunction!(train_dense, m)?)?;
     m.add_function(wrap_pyfunction!(train_file, m)?)?;
-    // PEP 440 spelling of the Cargo release candidate.
+    // Keep the PEP 440 spelling for both final versions and release candidates.
     m.add(
         "__version__",
         env!("CARGO_PKG_VERSION").replace("-rc.", "rc"),

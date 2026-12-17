@@ -104,29 +104,45 @@ pub(super) struct Scoring {
 }
 
 impl Scoring {
-    pub(super) fn new(gpu: &Gpu) -> Result<Self> {
-        let portable = Variant::Portable.load(gpu)?;
-        Ok(Self {
+    pub(super) fn new(gpu: &Gpu) -> Self {
+        Self {
             threads: gpu.score_threads,
             routes: HashMap::new(),
-            programs: HashMap::from([(Variant::Portable, Some(portable))]),
-        })
+            programs: HashMap::new(),
+        }
     }
 
-    pub(super) fn stream_variant(&mut self, gpu: &Gpu, dense: bool) -> Variant {
-        if self.threads < 128 {
-            return Variant::Portable;
+    pub(super) fn cold(&self) -> bool {
+        self.programs.is_empty()
+    }
+
+    // A block can switch back to portable when column sampling first
+    // encounters a missing value. Never reuse a dense route in that case.
+    pub(super) fn resident_variant(&mut self, gpu: &Gpu, dense_bytes: bool) -> Result<Variant> {
+        if dense_bytes && self.threads >= 128 && self.paired(gpu) {
+            return Ok(Variant::Paired128);
         }
-        // Streaming has its own program cache. Keep the calibrated
-        // resident routes unchanged and fall back if this pipeline fails.
-        if dense
-            && self
-                .programs
-                .entry(Variant::Paired128)
-                .or_insert_with(|| Variant::Paired128.load(gpu).ok())
-                .is_some()
+        if let std::collections::hash_map::Entry::Vacant(slot) =
+            self.programs.entry(Variant::Portable)
         {
-            return Variant::Paired128;
+            slot.insert(Some(Variant::Portable.load(gpu)?));
+        }
+        Ok(Variant::Portable)
+    }
+
+    fn paired(&mut self, gpu: &Gpu) -> bool {
+        self.programs
+            .entry(Variant::Paired128)
+            .or_insert_with(|| Variant::Paired128.load(gpu).ok())
+            .is_some()
+    }
+
+    pub(super) fn stream_variant(&mut self, gpu: &Gpu, dense: bool) -> Result<Variant> {
+        if self.threads < 128 {
+            return self.resident_variant(gpu, false);
+        }
+        if dense && self.paired(gpu) {
+            return Ok(Variant::Paired128);
         }
         let kind = if dense {
             Variant::Dense128
@@ -139,13 +155,20 @@ impl Scoring {
             .or_insert_with(|| kind.load(gpu).ok())
             .is_some()
         {
-            kind
+            Ok(kind)
         } else {
-            Variant::Portable
+            self.resident_variant(gpu, false)
         }
     }
 
-    pub(super) fn select(&self, bucket: Option<Bucket>) -> (Variant, Option<Bucket>) {
+    pub(super) fn select(
+        &self,
+        base: Variant,
+        bucket: Option<Bucket>,
+    ) -> (Variant, Option<Bucket>) {
+        if base != Variant::Portable {
+            return (base, None);
+        }
         match bucket.and_then(|b| self.routes.get(&b)) {
             Some(&variant) => (variant, None),
             None => (Variant::Portable, bucket),

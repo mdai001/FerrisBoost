@@ -15,6 +15,54 @@ pub(super) fn amortizes_dispatch(rows: usize) -> bool {
 const PARAM_BYTES: usize = 24;
 const SUMMARY_WORDS: usize = 8;
 
+/// Explicit requests bypass the performance heuristic, never the hardware
+/// limits. Integer sampling is optional: the scaled bitmap path needs FP64.
+pub(super) fn check_device(gpu: &Gpu, rows: usize) -> Result<()> {
+    check_limits(
+        gpu.fp64,
+        gpu.max_threads,
+        gpu.supports_storage_bindings(super::resident::BINDINGS as u32),
+        gpu.grid,
+        gpu.max_range,
+        rows,
+    )
+}
+
+fn check_limits(
+    fp64: bool,
+    threads: usize,
+    bindings: bool,
+    grid: [u32; 3],
+    range: usize,
+    rows: usize,
+) -> Result<()> {
+    ensure!(fp64, "Vulkan quantization requires shaderFloat64");
+    ensure!(
+        threads >= WORKGROUP_SIZE,
+        "Vulkan quantization requires {WORKGROUP_SIZE} compute threads per workgroup"
+    );
+    ensure!(
+        bindings,
+        "Vulkan quantization requires {} storage buffer bindings",
+        super::resident::BINDINGS
+    );
+    let groups = rows.div_ceil(WORKGROUP_SIZE).max(1);
+    ensure!(
+        u32::try_from(rows).is_ok() && dispatch_grid(grid, groups).is_some(),
+        "Vulkan quantization cannot dispatch {rows} rows within device limits"
+    );
+    // The fixed pairs dominate the f32 upload. Each summary and its staging
+    // copy are separate descriptors. The tree planner checks their total.
+    let largest = (rows.max(1) as u128 * 16)
+        .max(groups as u128 * (SUMMARY_WORDS * 4) as u128)
+        .max(PARAM_BYTES as u128);
+    ensure!(
+        largest <= range as u128,
+        "Vulkan quantization needs a {largest}-byte buffer, storage buffer range is {range} bytes"
+    );
+    Ok(())
+}
+
 /// Map a linear logical-workgroup count onto Vulkan's X/Y dispatch limits.
 pub(super) fn dispatch_grid(limits: [u32; 3], groups: usize) -> Option<[u32; 3]> {
     let x_limit = limits[0] as usize;
@@ -101,7 +149,28 @@ pub(crate) struct Quantizer {
     command: Option<Command>,
     buffer_rows: Option<usize>,
 
+    pub(super) traffic: ExactTraffic,
     host_summary: Vec<u32>,
+}
+
+#[derive(Default)]
+pub(super) struct ExactTraffic {
+    input_bytes: u64,
+    root_bytes: u64,
+    pub(super) delta_bytes: u64,
+}
+
+impl Drop for ExactTraffic {
+    fn drop(&mut self) {
+        if (self.root_bytes != 0 || self.input_bytes != 0)
+            && super::enabled("FB_VULKAN_PROFILE", false)
+        {
+            eprintln!(
+                "vk_profile exact_io input_bytes={} root_bytes={} delta_bytes={}",
+                self.input_bytes, self.root_bytes, self.delta_bytes
+            );
+        }
+    }
 }
 
 impl Quantizer {
@@ -125,6 +194,7 @@ impl Quantizer {
             command: None,
             buffer_rows: None,
 
+            traffic: ExactTraffic::default(),
             host_summary: Vec::new(),
         }
     }
@@ -141,8 +211,10 @@ impl Quantizer {
         };
         self.command = None;
         self.sampling = None;
+        // Only the input aliases the retired margins. The output, params
+        // and summaries are still sized for this fit and may be bound by
+        // the preceding tree. Reuse them on host-gradient recovery.
         self.input = None;
-        self.buffer_rows = None;
         if super::enabled("FB_VULKAN_PROFILE", false) {
             eprintln!(
                 "vk_profile resident_margins samples={} updates={} init_bytes={} recovery_bytes={}",
@@ -174,32 +246,7 @@ impl Quantizer {
     /// Whether this device can dispatch all rows with one workgroup per tile
     /// and hold the input, output, and compact partial summaries in buffers.
     pub(crate) fn can_run(&self, nrows: usize) -> bool {
-        if !self.gpu.fp64
-            || self.gpu.max_threads < WORKGROUP_SIZE
-            || !self
-                .gpu
-                .supports_storage_bindings(super::resident::BINDINGS as u32)
-        {
-            return false;
-        }
-        let groups = nrows.div_ceil(WORKGROUP_SIZE).max(1);
-        if dispatch_grid(self.gpu.grid, groups).is_none() || u32::try_from(nrows).is_err() {
-            return false;
-        }
-        let rows = nrows.max(1);
-        let Some(input_bytes) = rows.checked_mul(8) else {
-            return false;
-        };
-        let Some(output_bytes) = rows.checked_mul(16) else {
-            return false;
-        };
-        let Some(summary_bytes) = groups.checked_mul(SUMMARY_WORDS * 4) else {
-            return false;
-        };
-        input_bytes <= self.gpu.max_range
-            && output_bytes <= self.gpu.max_range
-            && summary_bytes <= self.gpu.max_range
-            && PARAM_BYTES <= self.gpu.max_range
+        check_device(&self.gpu, nrows).is_ok()
     }
 
     pub(super) fn can_stage_root(&self, rows: usize) -> bool {
@@ -239,14 +286,11 @@ impl Quantizer {
             if m.samples == 0 {
                 self.command = None;
                 self.sampling = None;
-                self.buffer_rows = None;
+                self.input = None;
             }
         }
         let logistic = !matches!(input, Input::Pairs(_));
-        ensure!(
-            self.can_run(input.len()),
-            "Vulkan device cannot fit the quantizer dispatch or storage buffers"
-        );
+        check_device(&self.gpu, input.len())?;
         let count = u32::try_from(input.len())?;
         let sampled = matches!(prep, Preparation::Sample { .. });
         let mut params = [0u8; PARAM_BYTES];
@@ -288,7 +332,7 @@ impl Quantizer {
         };
         ensure!(
             !logistic || sampled,
-            "packed sigmoid requires sampled quantization"
+            "resident gradients and packed sigmoid require sampled quantization"
         );
         if self.logistic != logistic {
             self.command = None;
@@ -301,18 +345,18 @@ impl Quantizer {
             self.target = target.cloned();
         }
         let mut rebuilt = self.buffer_rows != Some(input.len()) || self.command.is_none();
-        if self.buffer_rows != Some(input.len()) {
-            // These buffers are exact-sized for this row count. The input and
-            // readback are host mapped; quantized pairs and partial summaries
-            // remain device-only.
+        if self.input.is_none() || self.buffer_rows != Some(input.len()) {
+            // Resident margins already contain both predictions and labels.
             self.input = Some(match &self.margins {
                 Some(m) => m.values.clone(),
                 None => self.gpu.buffer(input_bytes, false, true)?,
             });
+        }
+        if self.buffer_rows != Some(input.len()) {
             self.params = Some(self.gpu.buffer(PARAM_BYTES, false, true)?);
             self.output = Some(self.gpu.buffer(output_bytes, true, false)?);
             self.summary = Some(self.gpu.buffer(summary_bytes, true, false)?);
-            self.readback = Some(self.gpu.buffer(summary_bytes, false, true)?);
+            self.readback = Some(self.gpu.buffer(summary_bytes.max(40), false, true)?);
             self.buffer_rows = Some(input.len());
         }
 
@@ -359,6 +403,7 @@ impl Quantizer {
                 .as_ref()
                 .expect("input buffer initialized")
                 .write(0, input.bytes())?;
+            self.traffic.input_bytes += input.bytes().len() as u64;
         }
 
         params[16..20].copy_from_slice(&count.to_le_bytes());
@@ -384,6 +429,7 @@ impl Quantizer {
                 .as_ref()
                 .unwrap()
                 .read(0, bytemuck::cast_slice_mut(&mut words[..len]))?;
+            self.traffic.root_bytes += (len * 4) as u64;
             let root = GradPairFixed {
                 grad: signed_words(words[0], words[1]),
                 hess: signed_words(words[2], words[3]),
@@ -481,6 +527,15 @@ impl Quantizer {
         let readback = self.readback.as_ref().unwrap();
         let grid = dispatch_grid(self.gpu.grid, groups)
             .ok_or_else(|| anyhow::anyhow!("quantizer workgroups exceed Vulkan X/Y limits"))?;
+        let gpu = &self.gpu;
+        let make_roots = || -> Result<[Program; 2]> {
+            let code = include_bytes!("shaders/root_rows.spv");
+            let (reduce, scatter) = rayon::join(
+                || gpu.program(code, "reduce_root", 3),
+                || gpu.program(code, "scatter_rows", 3),
+            );
+            Ok([reduce?, scatter?])
+        };
         if self.sampled {
             let arena = target.expect("sampled rows require arena");
             if self.sampling.is_none() {
@@ -491,26 +546,23 @@ impl Quantizer {
                 } else {
                     include_bytes!("shaders/sample.spv")
                 };
-                let gpu = &self.gpu;
                 let bindings = if self.margins.is_some() { 6 } else { 4 };
-                // Compile the three independent pipelines together. Commands
-                // still bind them in order with the original barriers.
-                let (sample, (bounds, quantize)) = rayon::join(
-                    || gpu.program(shader, "sample_pairs", bindings),
-                    || {
-                        rayon::join(
-                            || {
-                                gpu.program(
-                                    include_bytes!("shaders/bounds.spv"),
-                                    "sample_bounds",
-                                    3,
-                                )
-                            },
-                            || gpu.program(include_bytes!("shaders/masked.spv"), "quantize", 4),
-                        )
-                    },
+                let make_sample = || gpu.program(shader, "sample_pairs", bindings);
+                let make_bounds =
+                    || gpu.program(include_bytes!("shaders/bounds.spv"), "sample_bounds", 3);
+                let make_quantize =
+                    || gpu.program(include_bytes!("shaders/masked.spv"), "quantize", 4);
+                // Compile only the selected pipelines. Recording and submission
+                // remain ordered, including the dependency on the sampled bounds.
+                let need_roots = self.roots.is_none();
+                let ((sample, roots), (bounds, quantize)) = rayon::join(
+                    || rayon::join(make_sample, || need_roots.then(make_roots)),
+                    || rayon::join(make_bounds, make_quantize),
                 );
                 self.sampling = Some([sample?, bounds?, quantize?]);
+                if let Some(roots) = roots {
+                    self.roots = Some(roots?);
+                }
             }
             let [sample, bounds, quantize] = self.sampling.as_ref().unwrap();
             if let Some(m) = &self.margins {
@@ -538,11 +590,7 @@ impl Quantizer {
         command.barrier();
         if let Some(rows) = target {
             if self.roots.is_none() {
-                let code = include_bytes!("shaders/root_rows.spv");
-                self.roots = Some([
-                    self.gpu.program(code, "reduce_root", 3)?,
-                    self.gpu.program(code, "scatter_rows", 3)?,
-                ]);
+                self.roots = Some(make_roots()?);
             }
             let bindings = [summary, self.params.as_ref().unwrap(), rows];
             let [reduce, scatter] = self.roots.as_ref().unwrap();
@@ -570,6 +618,126 @@ fn signed_words(low: u32, high: u32) -> i64 {
 mod tests {
     use super::*;
     use crate::subsample::{row_selected, threshold_for, tree_key};
+
+    #[test]
+    fn explicit_quantization_checks_device_limits_before_dispatch() {
+        let check = |fp64, threads, bindings, range, rows| {
+            check_limits(fp64, threads, bindings, [2, 1, 1], range, rows)
+        };
+        for (result, reason) in [
+            (check(false, 128, true, 4096, 1), "shaderFloat64"),
+            (check(true, 127, true, 4096, 1), "128 compute threads"),
+            (check(true, 128, false, 4096, 1), "storage buffer bindings"),
+            (check(true, 128, true, 4096, 257), "dispatch"),
+            (check(true, 128, true, 4095, 256), "storage buffer range"),
+            (check(true, 128, true, 31, 1), "storage buffer range"),
+        ] {
+            assert!(result.unwrap_err().to_string().contains(reason));
+        }
+        check(true, 128, true, 4096, 256).unwrap();
+        check(true, 128, true, 32, 1).unwrap();
+    }
+
+    // A partial workgroup below the automatic threshold exercises the
+    // scaled path even on devices without shaderInt64. Every selected row
+    // has a nonzero Hessian, so the bitmap also identifies the sample.
+    fn check_bitmap(_compare_cuda: bool) -> Result<()> {
+        let n = 129usize;
+        let mut quant = Quantizer::new(Gpu::new(0, None)?);
+        let input: Vec<_> = (0..n)
+            .map(|i| GradPair {
+                grad: (i as f32 - 64.0) / 13.0,
+                hess: (1 + i % 7) as f32 / 16.0,
+            })
+            .collect();
+        let seed = 661;
+        let tree = 7;
+        for threshold in [threshold_for(0.6), u64::MAX, 0] {
+            let mut masked = input.clone();
+            let mut bits = vec![0u64; n.div_ceil(64)];
+            for (i, pair) in masked.iter_mut().enumerate() {
+                if row_selected(i as u64, threshold, seed, tree) {
+                    bits[i / 64] |= 1 << (i % 64);
+                } else {
+                    *pair = GradPair::default();
+                }
+            }
+            let q = GradQuantizer::try_new(&masked, n)?;
+            let expected: Vec<_> = masked.iter().map(|&pair| q.to_fixed(pair)).collect();
+            let (fixed, root, Rows::Bitmap(actual_bits)) = quant
+                .run(&masked, Preparation::Scaled(&q), None)?
+                .expect("device quantization")
+            else {
+                panic!("expected a bitmap")
+            };
+            let mut actual = vec![0i64; 2 * n];
+            fixed.read(0, bytemuck::cast_slice_mut(&mut actual))?;
+            assert_eq!(actual, GradPairFixed::flatten(&expected));
+            assert_eq!(actual_bits, bits);
+            assert_eq!(root, crate::hist::node_sum(&expected, None));
+
+            #[cfg(feature = "cuda")]
+            if _compare_cuda {
+                use crate::backend::cuda::{GpuTrainCtx, SharedHistogramConfig};
+
+                // One bin per row exposes the CUDA fixed pairs without a
+                // test-only download API or a reduction across rows.
+                let config = SharedHistogramConfig {
+                    runtime_log: false,
+                    device_quantize: Some(true),
+                    resident_blocks: Some(0),
+                    hist_streams: Some(1),
+                    ..Default::default()
+                };
+                let ctx = GpuTrainCtx::new(0, n, 1, n, 1, 128, config, false)?;
+                let (cuda_q, cuda_root, _) =
+                    ctx.upload_and_quantize_gpair_sampled(&input, threshold, seed, tree)?;
+                assert_eq!(cuda_q.grad_scale(), q.grad_scale());
+                assert_eq!(cuda_q.hess_scale(), q.hess_scale());
+                assert_eq!(cuda_root, root);
+                let rows = ctx.begin_tree_rows()?;
+                let bins: Vec<_> = (0..n as u8).collect();
+                let offsets = [0, n as u32];
+                let mut session = ctx.block_session(0, &bins, n, 1, &offsets, None)?;
+                let mut hist = Vec::new();
+                if session.requires_batched_hist() {
+                    session.histogram_device_batch(&[rows], &mut [&mut hist])?;
+                } else {
+                    session.histogram_device(rows, &mut hist)?;
+                }
+                assert_eq!(actual, GradPairFixed::flatten(&hist));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires Vulkan shaderFloat64 and 128 threads"]
+    fn scaled_bitmap_matches_cpu() -> Result<()> {
+        let mut quant = Quantizer::new(Gpu::new(0, None)?);
+        // Opposite subnormals cancel in the root. Nonzero Hessians hide
+        // flushed gradient words in the bitmap, so check every pair.
+        let mut input = Vec::new();
+        for bits in [1, 3, 0x007f_ffff, 0x0080_0000] {
+            for grad in [f32::from_bits(bits), -f32::from_bits(bits)] {
+                input.push(GradPair { grad, hess: 1.0 });
+            }
+        }
+        let q = GradQuantizer::try_new(&input, input.len())?;
+        let expected: Vec<_> = input.iter().map(|&p| q.to_fixed(p)).collect();
+        let (fixed, _, _) = quant.run(&input, Preparation::Scaled(&q), None)?.unwrap();
+        let mut actual = vec![0i64; 2 * input.len()];
+        fixed.read(0, bytemuck::cast_slice_mut(&mut actual))?;
+        assert_eq!(actual, GradPairFixed::flatten(&expected));
+        check_bitmap(false)
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires Vulkan shaderFloat64 and CUDA"]
+    fn scaled_bitmap_matches_cuda_exact() -> Result<()> {
+        check_bitmap(true)
+    }
 
     #[test]
     #[ignore = "requires Vulkan shaderInt64, shaderFloat64 and 128 threads"]

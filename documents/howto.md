@@ -1,66 +1,127 @@
 # FerrisBoost Python API How-To
 
-FerrisBoost is a histogram-based gradient-boosted tree library with NumPy,
-PyArrow, Parquet, and CSV training inputs. Its parameter names and JSON model
-format are designed to be familiar to XGBoost users, but FerrisBoost does not
-use a `DMatrix` object.
+FerrisBoost trains gradient-boosted trees directly from Parquet, CSV,
+CSV.gz, NumPy, pandas and PyArrow. It uses familiar XGBoost parameter
+names and supports [JSON model exchange](#save-load-and-exchange-models-with-xgboost)
+for compatible models.
 
-**Vulkan support is in development.** The stable 0.1.1.post1 wheels do not
-include Vulkan. This guide covers the 0.2.0rc1 pre-release, including
-[Vulkan training and prediction](#vulkan-training-and-gpu-prediction),
-[explicit prediction devices](#selecting-a-prediction-device) and
-[automatic CUDA batch expansion](#cuda-training). Sections marked **0.0.9**
-describe behavior introduced in that release.
+This guide targets FerrisBoost **0.2.0**. [Vulkan training and GPU prediction](#vulkan-training-and-gpu-prediction)
+are experimental. Vulkan training uses Exact mode. For Fast mode, see
+[CUDA training](#cuda-training). You can also [select a prediction device](#selecting-a-prediction-device)
+independently of the training device.
 
 ## Choose the input form
 
-Use the source-oriented API as the default:
-
-- **Large-data training, especially on GPU: pass a file path.** Parquet is the
-  preferred format. A path lets the planner inspect the schema and choose
-  quantization, block width, resident versus streaming execution, and spill
-  behavior without materializing the full table first.
-- **In-memory training:** NumPy is a required dependency. You can also pass
-  a PyArrow table or pandas DataFrame if you have the corresponding package
-  installed. Use these inputs when the data fits comfortably in memory.
-
-For CUDA training, FerrisBoost chooses a stable residency plan from the
-training shape and memory budget: full residency, hybrid execution, or
-streaming. It does not continuously migrate data between these modes during a
-training run.
-
-Do not put pandas on the main large-data path. In particular, avoid loading a
-complete Parquet dataset into a `DataFrame` and then converting it to NumPy or
-Arrow before calling FerrisBoost. That materializes the dataset before the
-planner can apply its memory budget and introduces avoidable host-memory and
-copying costs.
+For large datasets, pass a file path to avoid loading the entire table
+into Python. Parquet is the preferred format. For data already in memory,
+pass a NumPy array, a pandas DataFrame or a PyArrow table. NumPy is
+required. Install pandas or PyArrow only if you use those input forms.
 
 ```python
-# Recommended for large data. The label names a column in the file.
-model = fb.train(params, "train.parquet", label="target")
+import ferrisboost as fb
 
-# Optional convenience for data that is already resident in memory.
-model = fb.train(params, X_numpy, label=y_numpy)
+params = {"objective": "binary:logistic"}
+model = fb.train(params, "train.parquet", label="target")
 ```
 
-The same path-first input contract is the primary interface for large-data GPU
-training; GPU selection does not require users to redesign the loading plan.
+See [NumPy training](#train-from-numpy-arrays) for array input and
+[GPU training](#train-on-gpu) for device selection.
 
 ## Install
 
-Install the prebuilt wheel from [PyPI](https://pypi.org/project/ferrisboost/):
+Install FerrisBoost 0.2.0 from [PyPI](https://pypi.org/project/ferrisboost/) in a new environment.
+With `uv` on Linux, use the following commands.
 
 ```bash
 uv venv .venv
 source .venv/bin/activate
-uv pip install ferrisboost
+uv pip install ferrisboost==0.2.0
 ```
 
-To try Vulkan, use `uv pip install ferrisboost==0.2.0rc1` in place of the stable install above.
-On compatible x86-64-v3 systems, you can use `uv pip install ferrisboost-v3==0.2.0rc1` instead.
-Install only one distribution in each environment.
-Install the system Vulkan loader and a compatible driver for each GPU.
-The CUDA examples require a CUDA-enabled build.
+On Windows with PowerShell, select the virtual environment directly.
+
+```powershell
+uv venv .venv
+uv pip install --python .venv\Scripts\python.exe ferrisboost==0.2.0
+```
+
+On compatible x86-64-v3 systems, you can use
+`uv pip install ferrisboost-v3==0.2.0` instead. Install only one distribution
+in each environment. You can also [build from source](#install-from-the-source-tree).
+
+### GPU requirements
+
+The `ferrisboost` and `ferrisboost-v3` wheels include both GPU backends.
+Choose the backend with `device`. CPU is the default and needs no GPU driver.
+
+| Backend | Compatible hardware | Required software on Linux or Windows |
+|---|---|---|
+| CUDA | NVIDIA GPU with [compute capability](https://developer.nvidia.com/cuda/gpus) 7.5 or higher | NVIDIA driver compatible with CUDA 12.0. [Minimum driver versions](https://docs.nvidia.com/cuda/archive/12.0.0/cuda-toolkit-release-notes/index.html) are 525.60.13 on Linux and 527.41 on Windows. |
+| Vulkan (experimental) | Compatible discrete or integrated GPUs, including AMD, Intel and NVIDIA | Vulkan 1.1 or newer loader and a driver that supports Vulkan 1.1 or newer with compute on each selected GPU. |
+
+**Vulkan works without CUDA.** You do not need the CUDA Toolkit, a separate
+CUDA runtime or Python Vulkan bindings. For CUDA, the wheels also work
+without a local CUDA Toolkit.
+
+Examples of GPU families to check include AMD Radeon, Intel Arc and
+integrated Intel graphics, and NVIDIA GeForce. The 0.2.0 validation
+included AMD and NVIDIA GPUs on Windows, including a mixed pair. Intel
+hardware has not been verified in this release. A vendor name or an entry
+in [`fb.list_gpus()`](#list-available-gpus) alone does not guarantee that a
+particular workload will fit or that every optional feature is available.
+
+For one CUDA GPU use `device="cuda"`. For Vulkan use `device="vulkan"`
+or select a listed adapter explicitly. Pass the selector to both training
+and prediction when using the native Python model API.
+
+#### Install and check GPU drivers
+
+**Windows.** For CUDA, install the [NVIDIA graphics driver](https://www.nvidia.com/en-us/drivers/).
+For Vulkan, install a current graphics driver for each GPU from
+[AMD](https://www.amd.com/en/support/download/drivers.html),
+[Intel](https://www.intel.com/content/www/us/en/download-center/home.html)
+or [NVIDIA](https://www.nvidia.com/en-us/drivers/). On a laptop, check the
+manufacturer's driver recommendations.
+
+**Linux.**[^wsl] For NVIDIA GPUs, follow the [NVIDIA driver installation guide](https://docs.nvidia.com/datacenter/tesla/driver-installation-guide/index.html)
+or the [Ubuntu instructions](https://documentation.ubuntu.com/server/how-to/graphics/install-nvidia-drivers/).
+For Vulkan, install the [Vulkan loader](https://docs.vulkan.org/guide/latest/loader.html)
+and a driver for your GPU. On Debian and Ubuntu, the loader package is
+[`libvulkan1`](https://packages.debian.org/stable/libvulkan1). The optional
+[`vulkan-tools`](https://packages.debian.org/stable/vulkan-tools) package
+provides `vulkaninfo`.
+
+```bash
+sudo apt update
+sudo apt install libvulkan1 vulkan-tools
+```
+
+For AMD and Intel GPUs supported by Mesa, also install
+[`mesa-vulkan-drivers`](https://packages.ubuntu.com/noble/amd64/mesa-vulkan-drivers).
+For NVIDIA, use the Vulkan driver supplied with the NVIDIA graphics driver.
+
+```bash
+# For compatible AMD or Intel GPUs using Mesa
+sudo apt install mesa-vulkan-drivers
+```
+
+**Verify the installation.** Run `nvidia-smi` for the NVIDIA driver or
+`vulkaninfo --summary` for Vulkan if the tool is installed. Then check
+which selectors FerrisBoost sees in your Python environment.
+
+```bash
+python -c "import ferrisboost as fb; print(fb.list_gpus())"
+```
+
+Use a selector listed for the desired backend. A missing CUDA selector
+does not prevent Vulkan use. If no GPU is listed, see
+[device troubleshooting](#a-prediction-device-or-vulkan-adapter-is-unavailable).
+
+**Optional developer tools.** If you also need to build CUDA kernels,
+see NVIDIA's CUDA Toolkit instructions for
+[Linux](https://docs.nvidia.com/cuda/cuda-installation-guide-linux/) or
+[Windows](https://docs.nvidia.com/cuda/cuda-installation-guide-microsoft-windows/).
+Skip this step for the FerrisBoost wheels.
 
 ### Install from the source tree
 
@@ -79,24 +140,15 @@ uv run --no-sync maturin develop --release
 uv run --no-sync maturin develop --release --features "cuda,python,pyo3/extension-module"
 ```
 
-The Rust extension embeds the Vulkan shaders and loads the system Vulkan
-loader on demand. You can import FerrisBoost and use the CPU without a
-Vulkan installation. The `vulkan` extra remains available for compatibility
-and installs no additional packages.
+CPU use requires no GPU drivers. Vulkan needs a system loader and a
+compatible driver. The Python `vulkan` extra remains available for
+compatibility and installs no additional packages.
 
 Use a release build for training or benchmarking. A debug build is
 substantially slower.
 
-To build a wheel instead:
-
-```bash
-# Release wheel. This applies the required feature set, path remapping,
-# stripping, wheel sanitization, and RECORD regeneration.
-WHEEL_PATH=$(MATURIN=.venv/bin/maturin FB_PY=.venv/bin/python \
-  bash scripts/build_wheel.sh | tail -1)
-# Install exactly the newly built artifact, never a stale wildcard match.
-uv pip install "$WHEEL_PATH"
-```
+To build a local Python wheel, run `uv run --no-sync maturin build --release`.
+For a CUDA build, add `--features "cuda,python,pyo3/extension-module"`.
 
 The portable distribution is `ferrisboost`. Install `ferrisboost-v3` in a
 separate environment for CPUs with x86-64-v3 support. Both distributions
@@ -175,10 +227,9 @@ prediction = model.predict(X)
 For squared-error models, normal predictions and raw-margin predictions are
 the same.
 
-### Additional scalar objectives (0.0.9)
+### Additional scalar objectives
 
-In 0.0.9, these scalar objectives are available on CPU and CUDA with
-`gpu_math="exact"` or `gpu_math="fast"`.
+These objectives support CPU, CUDA Exact, CUDA Fast and experimental Vulkan Exact.
 
 | Objective | Use it for | Labels | Prediction | Default metric |
 |---|---|---|---|---|
@@ -211,12 +262,12 @@ negative-residual side by `expectile_alpha`. Its default `expectile` metric
 uses the same alpha. Its estimated starting score is one Newton correction
 from the weighted label mean.
 
-### Probability regression (0.0.9)
+### Probability regression
 
 Use `objective="reg:logistic"` for continuous targets in `[0, 1]`. Predictions
 are probabilities; `output_margin=True` returns raw margins. It shares the
-native logistic gradients and CPU/CUDA exact/fast paths with `binary:logistic`,
-but keeps its own objective name when saved and uses probability-space `rmse`
+same device options as `binary:logistic`. It retains its own objective name
+when saved and uses probability-space `rmse`
 as its default evaluation metric. Explicit `base_score` values also lie in
 `[0, 1]`. Use `FerrisBoostRegressor(objective="reg:logistic")` with sklearn.
 
@@ -289,9 +340,7 @@ Tweedie), pass an explicit positive `base_score`. See
 [Starting prediction](#starting-prediction-base_score).
 
 All of these objectives work with sample weights, monotone constraints,
-`alpha`, `max_delta_step`, GPU training, and XGBoost model exchange. On the
-CPU and with `gpu_math="exact"`, models match XGBoost exactly when every
-feature has fewer distinct values than `max_bin`.
+`alpha`, `max_delta_step`, GPU training and XGBoost model exchange.
 
 ### Quantile regression
 
@@ -351,10 +400,7 @@ and at most 64 are accepted. SHAP values, `pred_leaf`, `iteration_range`
 (rounds, `num_boost_round`-style) and `get_score` work as for multiclass models:
 `pred_contribs` returns `(n, n_quantiles, n_features + 1)`. The model JSON
 stores `num_target` and a vector `base_score`, and XGBoost loads it and
-FerrisBoost loads XGBoost's. On the CPU and with `gpu_math="exact"` the models
-match XGBoost exactly (same conditions as above); `gpu_math="fast"` keeps one
-prediction column per quantile on the device (the planner counts them) and
-reduces each quantile's scale in turn in the same fixed shape. `predict_to_parquet`
+FerrisBoost can load compatible XGBoost models. `predict_to_parquet`
 writes one column per quantile, `prediction_0`, `prediction_1`, ...
 
 ## Regularization and class imbalance
@@ -486,12 +532,8 @@ For in-memory data, each validation entry is a
 `(features, labels, name)` tuple, or `(features, labels, weights, name)` for a
 weighted validation set (see [Sample weights](#sample-weights)).
 
-To monitor training data, include the same input in `evals`. FerrisBoost can
-reuse its quantized data when an array evaluation shares the training matrix,
-or when file inputs resolve to the same ordered paths. CPU and CUDA exact also
-reuse training margins when the starting margins match. Independent evaluation
-sets update their cached margins with each new tree. CUDA fast reuses the
-quantized source when eligible and maintains separate evaluation margins.
+To monitor training data, include it in `evals`. Use a separate validation
+set for early stopping when evaluating generalization.
 
 ```python
 X_train, X_valid = X[:8_000], X[8_000:]
@@ -611,7 +653,7 @@ best_prediction = model.predict(
 
 ## Custom evaluation metrics
 
-Introduced in 0.0.9. Wrap a batch function in `fb.CustomMetric` and pass it
+Wrap a batch function in `fb.CustomMetric` and pass it
 through `eval_metric`, alone or in a list with built-in metric names. It works
 with built-in and [custom objectives](#custom-objectives) on CPU, CUDA and
 Vulkan. The callback runs on the host. AFT requires a built-in metric that
@@ -668,9 +710,10 @@ descriptor kind must match the training objective:
 | `multiclass` | `multi:softprob` or `multi:softmax` | `(raw_margin, labels)` |
 | `ranking` | `rank:ndcg`, `rank:pairwise`, or `rank:map` | `(raw_margin, labels, group_ptr)` |
 
-All three kinds work on CPU, Vulkan exact and a single CUDA device in exact
-or fast mode. The Python callback runs on the host. Custom objectives require
-`scale_pos_weight=1`.
+All three kinds work on CPU, Vulkan Exact and a single CUDA device in Exact
+or Fast mode. The Python callback computes gradients and Hessians on the
+host even when you use [Vulkan device quantization](#training-and-sampling).
+Custom objectives require `scale_pos_weight=1`.
 
 ```python
 def squared_error(raw_margin, labels):
@@ -796,8 +839,7 @@ Rules:
   Weighted binary `auc` uses `w * label` and `w * (1 - label)` as the
   positive and negative masses.
 - CPU and exact GPU training preserve model identity with the same weights.
-  For built-in objectives with per-row weights, CUDA fast budgets an extra
-  4 bytes per row for the device copy.
+  Allow additional GPU memory for per-row weights in CUDA Fast mode.
 
 FerrisBoost and XGBoost use different quantile sketches. Weighted bin
 boundaries can differ on continuous features, and matching bins alone
@@ -857,8 +899,9 @@ pred = model.predict(X_new, base_margin=np.log(exposure_new))
   order. CUDA scoring preserves the CPU result bit for bit. See
   [Selecting a prediction device](#selecting-a-prediction-device).
 
-With lossless bins the margins, trees and SHAP values are bit-identical to XGBoost
-trained with `DMatrix(x, base_margin=...)`.
+When comparing with XGBoost, supply the same starting margins to
+`DMatrix(x, base_margin=...)`. Compare explanations against the raw margins
+of the same model. Small floating-point differences are possible.
 
 ## Continue training (`init_model`)
 
@@ -959,13 +1002,15 @@ XGBoost. Use `colsample_bytree` to reduce input reads.
 
 ### Feature weights
 
-Available in 0.0.9. `feature_weights` biases feature
+`feature_weights` biases feature
 sampling at any stage whose `colsample_*` rate is below `1`:
 
 ```python
+weights = np.ones(X.shape[1], dtype=np.float32)
+weights[:2] = [4.0, 0.2]
 model = fb.train(
     {"objective": "binary:logistic", "colsample_bytree": 0.7,
-     "feature_weights": {"important_feature": 4.0, "rare_feature": 0.2}},  # named-column input
+     "feature_weights": weights},
     X, label=y, num_boost_round=100,
 )
 ```
@@ -985,22 +1030,13 @@ so weights are not a global feature ban. The usual nesting and interaction
 constraints still apply; their intersection can leave a leaf with no eligible
 features.
 
-Weights are resolved to feature order once and borrowed by the native nested
-samplers.
-Equal positive weights preserve the existing seeded uniform feature sequence
-exactly; `None` keeps the existing default behavior. Sampling uses FerrisBoost's
-own deterministic sequence, independent of XGBoost's nonuniform sampling
-algorithm. CPU, exact GPU, and fast GPU use the same host sampler. Weighted
-ordering uses host floating-point logarithms, so cross-architecture bitwise
-agreement is not guaranteed.
-Fast mode remains deterministic across repeated fast runs; this does not
-promise CPU/GPU whole-model equality. Feature weights are training parameters
+Equal positive weights preserve seeded uniform sampling. Weighted sampling
+can differ from XGBoost or across platforms. CUDA Fast results can also
+differ from CPU results. Feature weights are training parameters
 and are not stored in model metadata. For equivalent continued training, pass
 the same weights and sampling parameters again.
 
 ### Gradient-based row sampling
-
-Available in 0.0.9.
 
 `sampling_method="gradient_based"` changes how `subsample` chooses training
 rows. The default, `"uniform"`, preserves the existing uniform row sampler.
@@ -1020,9 +1056,9 @@ probability. Rows with zero score remain zero. Every row still receives a
 prediction from each resulting tree, whether or not it shaped that tree.
 `subsample=1` is an exact no-op for this method as well.
 
-Gradient-based sampling is available on CPU, CUDA exact and Vulkan exact,
-and on CUDA fast for supported objectives. Fast mode is repeatable, but its
-sample can differ from CPU sampling. Set `subsample=1` to use all rows.
+Gradient-based sampling works on CPU, CUDA Exact and Vulkan Exact, and on
+CUDA Fast for supported objectives. Fast mode is repeatable, but its sample
+can differ from CPU sampling. Set `subsample=1` to use all rows.
 `fb.train`, sklearn estimators and file inputs forward the setting.
 Continuation must use the same sampling parameters to reproduce an
 uninterrupted run.
@@ -1032,15 +1068,17 @@ uninterrupted run.
 `max_leaves` limits the total leaves per tree, including branches that stop
 growing early. Its default, `0`, adds no leaf limit. A value of `1` produces a
 root-only tree. `max_depth` is an independent limit, and `max_depth=0` also
-produces a root-only tree.
+produces a root-only tree. This also works with
+[explicit Vulkan device quantization](#training-and-sampling).
 
 `grow_policy="depthwise"` is the default. It grows one level at a time and
 spends the remaining leaf budget in node order. Set
 `grow_policy="lossguide"` (added in 0.1.1) to split the eligible leaf with the
 highest gain across the tree. Equal gains go to the lower node ID.
 Depthwise and loss-guided growth use the same split scoring and constraints.
-Loss-guided growth supports CPU, Vulkan exact and single-GPU CUDA exact and
-fast, including streamed Parquet. On CUDA, columns follow the residency plan and
+Loss-guided growth works on CPU, Vulkan Exact and single-GPU CUDA Exact
+and Fast, including streamed Parquet.
+On CUDA, columns follow the residency plan and
 rows stay on the device. Each split updates its children before the next
 leaf is selected, so streamed columns may be read more often than during
 depthwise growth.
@@ -1065,14 +1103,16 @@ ordering based on pooled statistics for the level.
 
 Symmetric growth doubles the leaf count at each new level. It stops before a
 level would exceed `max_leaves`, so `max_leaves=31` allows at most 16 leaves.
-It supports CPU, Vulkan exact and single-GPU CUDA exact and fast, including
-streamed file inputs. All growth policies use the same XGBoost-compatible JSON tree format
-and predictors.
+Symmetric growth works on CPU, Vulkan Exact and single-GPU CUDA Exact and
+Fast, including streamed file inputs. [Vulkan device quantization](#training-and-sampling)
+supports all three growth policies. All three use the same XGBoost-compatible
+JSON tree format and predictors.
 
 The same `grow_policy` values are available on sklearn estimators. In Rust, pass
 `GrowPolicy::LossGuide` or `GrowPolicy::Symmetric` to
-`train::train_weighted_with_grow_policy` or
-`train::train_gpu_weighted_with_grow_policy`. Use `None` for unweighted
+`train::train_weighted_with_grow_policy` (CPU),
+`train::train_gpu_weighted_with_grow_policy` (CUDA) or
+`vulkan::train_weighted_with_grow_policy` (Vulkan). Use `None` for unweighted
 training. Import the enum as `ferrisboost::types::GrowPolicy`. Symmetric
 growth requires one communication rank (`Comm::size() == 1`) and can use
 multiple local CPU threads. The existing Rust training entry points default to
@@ -1132,14 +1172,8 @@ features, predictions never decrease (or never increase) as a constrained
 feature grows. Missing values follow each split's learned default direction
 and are not ordered relative to real values.
 
-The rules are XGBoost's (`hist`, single output): each node keeps lower and
-upper bounds on its weight, candidate splits whose child weights go the wrong
-way are discarded, and children inherit bounds split at the midpoint of
-their weights. Constrained models match XGBoost exactly when every feature has
-fewer distinct values than `max_bin`, on CPU and GPU, with or without
-weights. CPU and `gpu_math="exact"` GPU models stay byte-identical. The
-constraints are not stored in the saved model, as in XGBoost; prediction does
-not need them.
+Training enforces the constraints when selecting splits. Supply them
+again when continuing training. Prediction requires only the fitted model.
 
 ## Missing values and the `missing` sentinel
 
@@ -1200,10 +1234,19 @@ split sends a chosen set of categories to the right child and every other
 category to the left.
 
 ```python
+import numpy as np
+import ferrisboost as fb
+
+rng = np.random.default_rng(42)
+features = rng.normal(size=(512, 4)).astype(np.float32)
+features[:, 1] = rng.integers(0, 3, size=len(features))
+features[:, 2] = rng.integers(0, 12, size=len(features))
+labels = (features[:, 0] + (features[:, 1] == 2) > 0).astype(np.float32)
+
 model = fb.train(
     {"objective": "binary:logistic", "max_cat_to_onehot": 4, "max_cat_threshold": 64},
-    X,                                  # NumPy array of floats
-    label=y,
+    features,
+    label=labels,
     feature_types=["q", "c", "c", "q"],  # "c" = categorical, "q" = numeric
     num_boost_round=100,
 )
@@ -1220,7 +1263,8 @@ How a feature is declared:
   are rejected so a categorical column is never trained as one by accident.
   A category becomes its integer code (its position in the category list), and
   the category list is **stored in the model** (see *Named categories* below);
-  missing values stay missing. An explicit `feature_types` overrides detection.
+  missing values stay missing. Explicit `feature_types` can override detection
+  but do not replace `enable_categorical=True`.
   Categories must be strings or integers, as in XGBoost; other category types
   (floats, booleans, ...) raise `ValueError`.
 - **Parquet dictionary columns** are categorical automatically, unless an
@@ -1324,10 +1368,8 @@ model.get_categories()  # [['Oslo', 'Lima', ...], None]
 
 - The list holds the values in order of first appearance in the rows (files in
   order, then rows), the same rule as Parquet string columns, independent of
-  batching and thread count. The same rows as CSV or as Parquet train the same
-  model, on CPU and GPU (`gpu_math="exact"` is byte-identical to the CPU under
-  every residency plan, and the GPU plan CSV makes after its first pass is the
-  Parquet plan).
+  batching and thread count. Keep the same column types and category
+  values when switching file formats.
 - Fields are taken verbatim (no trimming; numbers, `true` or dates in a text
   column are the strings as written). Only an empty field is missing: `NA` or
   `null` are categories (`pandas.read_csv` reads them as missing by default).
@@ -1375,21 +1417,13 @@ is scored the same way:
   had in training, goes left at a categorical split). A string dictionary has
   no values such a model could look up and is read by its indices.
 
-Split search follows XGBoost:
+With fewer than `max_cat_to_onehot` categories (default 4), FerrisBoost
+uses one-versus-rest splits. Otherwise it considers groups of categories.
+`max_cat_threshold` (default 64) limits the search for grouped splits.
+Large values of either setting can increase training time.
 
-- a feature with fewer than `max_cat_to_onehot` categories (default 4) is split
-  one-versus-rest (a large `max_cat_to_onehot` over thousands of categories is
-  slow);
-- otherwise the categories are sorted by their leaf weight and prefixes of that
-  order are scanned, at most `max_cat_threshold` (default 64) per direction;
-- both missing-value directions are tried, and ties resolve to the earlier
-  candidate, so training is deterministic and does not depend on thread count.
-
-`lambda`, `alpha`, `max_delta_step`, `min_child_weight`, `gamma`, sample weights,
-`monotone_constraints` on the numeric features, `subsample` and `colsample_bytree`
-all apply. With lossless binning (numeric columns with fewer distinct values than
-`max_bin`, categorical codes) the trees and predictions match XGBoost
-`tree_method="hist"` exactly, for regression, binary, and multiclass objectives.
+Regularization, sample weights, row and column sampling still apply.
+Use monotone constraints on numeric features only.
 
 Prediction handles category sets on every path (arrays, pandas / PyArrow, files,
 `predict_to_parquet`, multiclass). Named input is re-coded by value with the
@@ -1404,8 +1438,10 @@ both directions. A loaded XGBoost
 model may use category ids above 65533; prediction follows its sets, with
 unknown or invalid values going left.
 
-Both CUDA math modes support categorical features. Some split searches
-also use the CPU, including those for symmetric trees.
+Categorical training works on CPU, both CUDA modes and Vulkan Exact.
+Some GPU training runs also use the CPU for split selection. This includes
+Vulkan training on features with many categories. The same category limits
+apply across devices. Leave `cols_per_block` unset for automatic sizing.
 
 ## Learning to rank
 
@@ -1418,9 +1454,14 @@ documents inside a group by relevance.
 import numpy as np
 import ferrisboost as fb
 
-# 3 queries with 4, 3 and 5 documents; graded relevance labels 0-4.
-# The rows must be sorted by query.
+# The rows in each dataset are sorted by query.
+rng = np.random.default_rng(42)
 qid = np.array([0] * 4 + [1] * 3 + [2] * 5)
+qid_valid = np.repeat([3, 4], 4)
+X = rng.normal(size=(len(qid), 3)).astype(np.float32)
+X_valid = rng.normal(size=(len(qid_valid), 3)).astype(np.float32)
+relevance = np.array([3, 1, 0, 2, 1, 2, 0, 4, 0, 1, 3, 2], dtype=np.float32)
+relevance_valid = np.array([1, 2, 0, 3, 3, 1, 2, 0], dtype=np.float32)
 model = fb.train(
     {"objective": "rank:ndcg", "eta": 0.1, "max_depth": 4,
      "eval_metric": "ndcg@5"},
@@ -1467,13 +1508,8 @@ group form no pair; a group of one document or with equal labels contributes
 nothing. `subsample` and `colsample_*` work as for every objective: rows are
 sampled after the group gradients are computed.
 
-With `lambdarank_pair_method="mean"` the sampled pairs come from XGBoost's
-generator (one draw of the training `std::mt19937` per round, `seed` selects
-the stream), so models match XGBoost's on losslessly binned data when
-`subsample` and `colsample_*` are 1. The integer sampling adapter follows the
-native XGBoost platform (libstdc++ on Linux, MSVC STL on Windows), so `mean`
-training can produce different models across operating systems. Saved models
-remain portable; CPU and GPU exact remain byte-identical on each platform.
+With `lambdarank_pair_method="mean"`, the sampled pairs can differ between
+operating systems even with the same seed. Saved models remain portable.
 
 **Unbiased learning to rank.** With `lambdarank_unbiased=True` the rows of a
 query group are taken to be in the order the documents were **displayed**, and
@@ -1484,17 +1520,9 @@ position biases out of the pair gradients. Positions beyond
 `lambdarank_num_pair_per_sample` (`topk`; at most 32 for `mean`) are not
 tracked. The estimates are stored with the objective in the model JSON as
 `ti+` / `tj-` (32-bit arrays, as in XGBoost); they do not change predictions.
-Models match XGBoost's bit for bit on losslessly binned data, on the CPU and
-with `gpu_math="exact"` (byte-identical to the CPU). With `gpu_math="fast"` the
-bias estimation runs on the device too: reproducible from run to run, close to
-but not byte-identical to the CPU (the same caveat as fast ranking in general).
-Every round it makes two passes over the pairs, the first finding the exact
-maximum of what will be added so the fixed-point scale fits the bias-divided
-gradients, and a gradient or statistic that is not finite is an error.
-
-In fast unbiased ranking, a sigmoid that rounds to 1 uses a minimum
-`1 - sigmoid` of `2^-24` when estimating position bias. This keeps that cost
-finite; saturated scores can therefore differ from XGBoost and exact mode.
+CUDA Fast supports unbiased ranking. Its results can differ from Exact
+mode and XGBoost, especially for extreme predictions. Non-finite gradients
+or statistics raise an error.
 
 **Metrics.** `ndcg`, `map` and `pre`, with XGBoost's syntax and values: `ndcg@k`
 and `map@k` truncate at `k`, a trailing `-` (`ndcg-`, `ndcg@5-`) scores a group
@@ -1542,7 +1570,7 @@ ranker.predict(X_valid)
 XGBoost `rank:*` models load with `Model.load_model` (and FerrisBoost ones in
 XGBoost); the objective parameters are stored in the model JSON. On the GPU,
 `gpu_math="exact"` computes the group gradients on the host and stays
-byte-identical to the CPU; `gpu_math="fast"` computes them on the device (see
+byte-identical to the CPU. CUDA `gpu_math="fast"` computes them on the device (see
 [Train on GPU](#train-on-gpu)).
 
 ## Multiclass classification
@@ -1621,7 +1649,8 @@ Limitations in this version:
   `predict()`.
 
 `predict_to_parquet` scores multiclass outputs in bounded batches and
-preserves row order. File-based `base_margin` values are read separately.
+preserves row order. See [file prediction](#file-prediction) for memory use
+with `base_margin`.
 Choose a new `.parquet` or `.pq` path. The method refuses to overwrite
 an existing file and removes partial output if prediction fails.
 
@@ -1659,22 +1688,23 @@ print(clf.best_iteration, clf.evals_result()["validation_0"]["logloss"][-1])
 clf.save_model("clf.json")                # XGBoost-compatible JSON
 ```
 
-- `fit(X, y, sample_weight=, base_margin=, eval_set=, sample_weight_eval_set=, base_margin_eval_set=, init_model=, verbose=)`,
-  `predict`, `predict_proba`, `apply`, `score`, `get_params` / `set_params`, `clone`,
-  pickling, `GridSearchCV`, `cross_val_score`, and `Pipeline` work. Constructor
+- Pass options after `X, y` to `fit` by keyword. All three estimators accept
+  `sample_weight`, `base_margin`, `eval_set`, `sample_weight_eval_set`,
+  `base_margin_eval_set`, `verbose` and either `init_model` or its alias
+  `xgb_model`. The ranker also accepts `qid`, `group`, `eval_qid` and
+  `eval_group`. See [learning to rank](#learning-to-rank).
+- All three provide `predict`, `apply`, `get_params` and `set_params`.
+  Only the classifier provides `predict_proba`. Constructor
   parameters use XGBoost's names (`n_estimators`, `learning_rate`, `max_depth`,
   `subsample`, `colsample_by*`, `reg_alpha`, `reg_lambda`, `n_jobs`,
   `random_state`, `eval_metric`, `early_stopping_rounds`, ...) plus FerrisBoost's
-  `device`, `gpu_math`, `cols_per_block`, `quantile_alpha`,
-  `tweedie_variance_power`, `huber_slope`, and `importance_type`. `None` means
-  use FerrisBoost's default.
-- Estimators accept `device`, `gpu_math` and `cols_per_block`. To set
-  `gpu_memory_budget`, `device_quantize`, `resident_blocks`, `hist_streams`
-  or `hist_nodes_per_batch`, use `fb.train` directly.
-- `predict` and `predict_proba` use the estimator's `device` setting.
-  Use `"cuda"` or `"cuda:N"` for CUDA, or a
-  [Vulkan selector](#vulkan-training-and-gpu-prediction).
-  `apply` uses Vulkan for a Vulkan estimator and the CPU otherwise.
+  `device`, `gpu_math`, `gpu_memory_budget`, `device_quantize`, `cols_per_block`,
+  `quantile_alpha`, `tweedie_variance_power`, `huber_slope`, and `importance_type`.
+  `None` means use FerrisBoost's default. Use `fb.train` for the CUDA controls
+  `resident_blocks`, `hist_streams` and `hist_nodes_per_batch`.
+- `predict`, `predict_proba` where available, and `apply` use the estimator's
+  `device`. For CUDA, use ordinal 0 for [SHAP and leaf indices](#shap-on-the-gpu).
+  For Vulkan, see [Estimators and SHAP](#estimators-and-shap).
 - Set `grow_policy="depthwise"`, `"lossguide"`, or `"symmetric"` on the
   estimator. `None` uses depthwise growth. Estimators restored from a 0.1.0
   pickle use this default on their next fit. Their fitted model and predictions
@@ -1707,7 +1737,7 @@ clf.save_model("clf.json")                # XGBoost-compatible JSON
   like `XGBModel.apply`: a `float32` array of shape `(n_samples, n_trees)` (a
   multiclass model has `num_class` trees per boosting round). Without
   `iteration_range`, a model trained with early stopping uses its
-  `best_iteration`. It uses `Model.predict(..., pred_leaf=True)`. An estimator configured with a Vulkan device also uses it for `apply()`.
+  `best_iteration`. It uses `Model.predict(..., pred_leaf=True)`.
 - Binary classification uses `binary:logistic`; more than two classes switch to
   `multi:softprob` (or `multi:softmax` if you ask for it) and set `num_class`.
   Labels can be any sortable class values; they are encoded internally and
@@ -1723,9 +1753,11 @@ clf.save_model("clf.json")                # XGBoost-compatible JSON
   XGBoost). `verbose` defaults to `False` (set it to see the validation metrics
   per round).
 - `score(X, y)` reports accuracy for classification and R² for ordinary
-  regression. Survival models use negative log-likelihood. For ranking, include a `qid` column
-  in `X`. The ranker uses the last evaluation metric or the default for
-  the ranking objective.
+  regression. Survival models return the negated loss (`-NLL`, higher is
+  better). For ranking, include a `qid` column in `X`. The ranker uses the
+  last evaluation metric or its configured objective's default. Loading a
+  model does not restore the ranker's constructor settings. For example,
+  specify `eval_metric="map"` to score a loaded model with MAP.
 - `get_ferrisboost_params()` returns the training parameter dictionary
   derived from the estimator settings. `get_num_boosting_rounds()` returns
   the requested number of rounds (100 when `n_estimators=None`).
@@ -1802,8 +1834,10 @@ model = fb.train(
 The format is inferred from the file extension. Supported extensions are
 `.parquet`, `.pq`, `.csv`, and `.csv.gz`.
 
-For several files, pass a list of paths, a directory, or a glob such as
-`"data/*.parquet"`. Wildcards (`*`, `?`) apply only to the file name.
+For several files, pass a directory, a glob such as `"data/*.parquet"`, or
+a nonempty list or tuple of path specifications. Directory searches are
+nonrecursive. Wildcards (`*`, `?`) apply only to the file name. An empty
+match raises an error.
 FerrisBoost removes duplicate paths and sorts the files lexicographically.
 Use one format per input. You can mix `.csv` and `.csv.gz` files.
 
@@ -1844,7 +1878,10 @@ limits, available work, and memory safety bounds. Readers preserve file and row
 order for Parquet, CSV, and CSV.gz inputs.
 
 Each file-backed validation entry takes one path specification and a name,
-for example `evals=[("valid/*.parquet", "valid")]`. Validation reuses the
+for example `evals=[("valid/*.parquet", "valid")]`. Use a single file,
+directory or glob in each entry. A list of paths inside an entry is
+unsupported. Validation and training must use the same format (Parquet
+or CSV, including CSV.gz). Validation reuses the
 training selectors for labels or AFT bounds, weights, query IDs and starting
 margins. Feature columns are matched to the training features by
 name, so their order may differ, but a validation file with missing or extra
@@ -2022,36 +2059,21 @@ model = fb.train(
 )
 ```
 
-The CUDA memory planner chooses a training plan from the input shape and
-memory budget, without manual chunk or batch tuning:
-- **Residency plan**: The planner selects full GPU residency, hybrid residency,
-  or streaming from the training shape and budget. The plan stays stable during
-  training; data is not continuously migrated between modes.
-- **`gpu_memory_budget`**: Sets the planner's budget for GPU training memory.
-  When omitted, the planner derives a budget from currently free VRAM and keeps
-  safety headroom. It is not a hard cap on all GPU memory used by this process
-  or by other processes. When you set it together with an explicit
-  `cols_per_block`, `hist_streams` or `resident_blocks`, the planned training
-  memory must fit: an override that needs more raises `ValueError` before
-  training starts, naming the override and the memory it needs. Without an
-  explicit budget, the overrides take precedence over automatic sizing.
-  `resident_blocks` is always capped at the physical block count.
+CUDA automatically adapts to the input and available GPU memory. Leave the
+memory settings unset for automatic selection.
+
+- **`gpu_memory_budget`** sets the training budget in bytes. Other allocations
+  can raise total GPU usage above this value. An explicit `cols_per_block`,
+  `hist_streams` or `resident_blocks` setting that cannot fit an explicit
+  budget raises `ValueError`. Reduce the setting or use automatic selection.
 - **`gpu_math`**: `"exact"` (default) produces a byte-by-byte exact model
   matching CPU training. `"fast"` is deterministic, but CPU and GPU models are
   not guaranteed to be bit-identical; FerrisBoost does not promise universal
   parity with XGBoost GPU training.
-- **Objectives and parameters on GPU**: Built-in objectives, growth constraints,
-  sampling controls and sample weights work with `device="cuda"` and
-  `gpu_math="exact"`. Exact mode computes objective derivatives on the host
-  and preserves CPU/GPU model parity.
-- **`gpu_math="fast"`**: Native scalar, multiclass, quantile and ranking
-  objectives compute derivatives, quantization scales and prediction updates
-  on the device. Runs are deterministic but need not match CPU bit for bit.
-  `reg:absoluteerror` and `reg:quantileerror` reduce their residual scale on
-  the device. Leave `device_quantize` at its CUDA default or set it to `True`.
-  CUDA fast rejects `device_quantize=False` and both survival objectives.
-  [Custom objectives](#custom-objectives) compute derivatives on the host
-  in both CUDA modes.
+- **Objectives.** CUDA Exact supports all built-in objectives. CUDA Fast
+  excludes both survival objectives and requires `device_quantize=True`
+  (the CUDA default). [Custom objectives](#custom-objectives) run their
+  Python callbacks on the CPU in either mode.
 - **Ranking on the GPU**. CUDA exact matches the CPU model byte for byte.
   CUDA fast supports `topk`, `mean` and `lambdarank_unbiased=True`. Results
   are repeatable but can differ from CPU results. Very large query groups
@@ -2063,34 +2085,22 @@ memory budget, without manual chunk or batch tuning:
 - **Categorical features** work in both CUDA modes. See
   [Categorical features](#categorical-features).
 - **`device_quantize`**: `True` (default) performs fixed-point gradient and
-  Hessian quantization on the GPU. Feature binning and feature bins remain on
-  the host/source side.
+  Hessian quantization on the GPU. Feature binning runs on the CPU.
 - **`hist_nodes_per_batch`** sets the maximum number of nodes CUDA processes together.
   Leave it unset for automatic selection. Set `1` to disable batching or
-  `2` through `32` to specify an upper bound. This parameter takes precedence
-  over `FB_HIST_NODES_PER_BATCH`, which accepts the same range.
+  `2` through `32` to specify an upper bound.
 - **`hist_streams`** accepts `1` or `2` to override automatic CUDA staging.
-  This setting does not limit total GPU concurrency.
-- **`max_depth`**: Supported depths range from 0 to 14.
-
-Set `FB_PROFILE=1` for CUDA allocation diagnostics. The estimated peak describes
-planned training allocations. Reported device use is sampled after allocation.
+- **`max_depth`** supports depths from 0 to 14.
 
 ### What runs where
 
-The table describes CUDA builds. For Vulkan, see the next section.
-
-| Step | Where it runs |
-|---|---|
-| Histograms and row partition | GPU for both math modes; built-in objective gradients run on the host in exact mode and on the device in fast mode. Custom objective callbacks run on the host |
-| Split search | CUDA can also use the CPU for streamed data and some symmetric trees, including those with constraints or per-level or per-node sampling |
-| Feature binning and file ingest | Host |
-| Scores and raw margins | `predict` and `predict_to_parquet` default to CPU. An explicit `device="cuda:N"` selects GPU N. With no device, `predict(..., use_gpu=True)` chooses between CPU and CUDA GPU 0 |
-| SHAP values, interactions and leaf indices | CPU by default. `use_gpu=True`, `device="cuda"` or `device="cuda:0"` selects CUDA GPU 0. Other ordinals are unsupported |
+Training and prediction select devices independently. Both GPU backends can
+use the CPU for part of training. Python callbacks and feature binning run
+on the CPU. See [prediction devices](#selecting-a-prediction-device) for
+scoring defaults and [GPU explanations](#shap-on-the-gpu) for device limits.
 
 Requesting CUDA on a build without CUDA support raises an error.
-The maximum depth is 14 on both CUDA and CPU. Fast mode requires
-`device_quantize=True` and excludes survival objectives.
+The maximum training depth is 14 on CPU, CUDA and Vulkan.
 
 ### List available GPUs
 
@@ -2120,28 +2130,28 @@ lack a capability or the memory needed by a particular model.
 
 ### Vulkan training and GPU prediction
 
-**In development.** These examples require the [0.2.0rc1 wheels](#install) or a compatible source build.
-Install a Vulkan 1.1 or newer loader and a compatible
-driver for each GPU. No Python Vulkan bindings are required.
+**Vulkan support is experimental in 0.2.0.** See [GPU requirements](#gpu-requirements)
+for hardware and driver prerequisites. Training supports only `gpu_math="exact"`,
+the default.
+For `gpu_math="fast"`, use [CUDA](#cuda-training).
 
-Choose `device="vulkan"` to let FerrisBoost select a GPU. Training
-settings adapt automatically to the data, device capabilities and
-available memory. You can leave all GPU tuning options unset.
+FerrisBoost 0.2.0 offers only Exact mode on Vulkan because a separate
+Fast mode did not deliver consistent performance gains across workloads.
 
-| Operation | Vulkan support in 0.2.0rc1 |
+| Operation | Vulkan support |
 |---|---|
-| Training | `fb.train` and scikit-learn estimators with `gpu_math="exact"`. Column blocks can stay on the GPU or stream as memory allows. |
-| Training controls | Vulkan uses the shared exact training path, including survival objectives, validation, early stopping and continuation. Custom objectives and other Python callbacks run on the host. |
-| Prediction | `Model.predict` returns scores, raw margins or leaf indices. `Model.predict_to_parquet` streams scores or margins to a file. |
-| Scikit-learn | `predict`, `predict_proba` where available, and `apply` use the estimator's Vulkan selector. |
-| Multiple GPUs | Select distinct Vulkan indices on one host. The GPUs may come from different vendors. Select one backend per call. |
-| Other backends | Use CUDA for `gpu_math="fast"`. Use CPU or CUDA GPU 0 for SHAP contributions and interactions. |
+| [Training and sampling](#training-and-sampling) | `fb.train` and scikit-learn estimators support Exact training, including survival objectives, validation, early stopping and continuation. Python callbacks run on the host. |
+| [GPU memory](#gpu-memory-for-vulkan-training) | Columns can stay on the GPU or stream in blocks. Each selected adapter has its own budget. |
+| [Repeated training](#repeated-vulkan-training) | `fb.vulkan_training_session()` can reuse a device across sequential single-device fits. |
+| [Prediction](#prediction-on-vulkan) | `Model.predict` returns scores, raw margins, leaf indices, SHAP contributions or interactions. `Model.predict_to_parquet` writes scores or margins. |
+| [Estimators and SHAP](#estimators-and-shap) | `predict`, `predict_proba` where available, and `apply` use the estimator's Vulkan selector. |
+| [Rust without Python](#rust-without-python) | Enable the `vulkan` Cargo feature for training, dense prediction and file prediction. |
 
 `fb.vulkan_devices()` returns a list of dictionaries. Each contains the
 adapter's `index`, `name`, numeric Vulkan device `type` and `vendor_id`.
-Unlike `fb.list_gpus()`, this function can also report Vulkan CPU devices. Use the reported index
-when selecting a GPU. Enumeration alone does not check that a given fit
-will run within the adapter's memory and compute limits.
+Unlike [`fb.list_gpus()`](#list-available-gpus), this function can also
+report Vulkan CPU devices. Enumeration alone does not check that a given
+fit will run within the adapter's memory and compute limits.
 
 ```python
 import ferrisboost as fb
@@ -2163,12 +2173,49 @@ for one specific adapter or a comma-separated list of distinct local indices
 such as `"vulkan:0,1"` for several adapters in one process. These adapters
 can be from different vendors on the same host. Use the indices reported
 by `fb.vulkan_devices()`. CUDA ordinals can differ.
-Predictions preserve input order. You can save the model and load it on
-a different backend.
+Use one backend per call. You can save the model and load it on a different
+backend.
 
-Leave `device_quantize` unset for automatic selection or use
-`device_quantize=False` to force host quantization. Vulkan rejects
-`device_quantize=True` and `gpu_math="fast"` with `ValueError`.
+#### Training and sampling
+
+Feature binning runs on the host. Use `device_quantize` to choose where
+FerrisBoost quantizes gradients and Hessians in Exact mode.
+
+| `device_quantize` | Behavior on Vulkan |
+|---|---|
+| Omitted or `None` | Let FerrisBoost choose based on the input, device capabilities and available memory. |
+| `False` | Quantize on the host. |
+| `True` | Require GPU quantization. An unsupported request raises an error. |
+
+For automatic selection, omit `device_quantize` or set it to `None`.
+The string `"auto"` is invalid. If a selected Vulkan GPU lacks double-precision
+shader support (FP64), automatic mode allows CPU quantization while the GPU
+can still perform other supported training steps.
+
+For `device_quantize=True`, select one or more local Vulkan adapters, for
+example `device="vulkan:0,1"`, and set `max_depth` from 0 through 14.
+Every selected GPU must support the operation and have enough memory for
+the rows and at least one working block of columns. If any GPU cannot meet
+the request, training raises an error. Leave the option unset to allow CPU
+quantization. See [GPU memory](#gpu-memory-for-vulkan-training).
+
+This option applies to gradients and Hessians. It does not move feature
+binning or Python callbacks to the GPU. Some training steps can still use
+the CPU, including split selection for [high-cardinality categorical
+features](#categorical-features).
+
+You can combine explicit device quantization with these training options.
+
+- Numeric and categorical features work with `depthwise`, `lossguide` and
+  `symmetric` growth. You can set monotone and interaction constraints,
+  L1 regularization (`alpha`) and `max_delta_step`.
+- Use `colsample_bytree`, `colsample_bylevel` and `colsample_bynode` to
+  sample columns. For rows, choose `sampling_method="uniform"` or
+  `"gradient_based"` and set the rate with `subsample`.
+- Single- and multi-output training includes multiclass classification and
+  multi-quantile regression. For [custom objectives](#custom-objectives),
+  the callback computes gradients and Hessians on the host before the GPU
+  quantizes them.
 
 #### GPU memory for Vulkan training
 
@@ -2180,21 +2227,132 @@ live training buffers to 512 MiB **on each selected GPU**. Devices do
 not share a pooled budget. Driver allocations can raise total GPU
 memory usage above this limit.
 
-At least one column block and its working buffers must fit. If training
-runs out of memory, try a smaller `cols_per_block` or increase the budget
-if space is available. The CUDA settings `hist_nodes_per_batch`,
-`hist_streams` and `resident_blocks` are validated but have no effect on
-Vulkan training.
+Leave `cols_per_block` unset for automatic sizing. If a block is too large,
+reduce `cols_per_block` or increase the budget when possible. The CUDA
+settings `hist_nodes_per_batch`, `hist_streams` and `resident_blocks` are
+validated but have no effect on Vulkan training.
+
+#### Repeated Vulkan training
+
+Use `fb.vulkan_training_session()` in Python to reuse one compatible GPU
+across sequential fits on the calling thread. Each fit starts with fresh
+data and model state. To add rounds to a fitted model, use
+[`init_model`](#continue-training-init_model). Leaving the scope releases
+the idle device.
+
+```python
+params = {"device": "vulkan", "objective": "binary:logistic"}
+with fb.vulkan_training_session():
+    first = fb.train(params, x_train, label=y_train, num_boost_round=20)
+    second = fb.train(params, x_other, label=y_other, num_boost_round=20)
+```
+
+Changing the GPU, budget or workload can prevent reuse. The session leaves CPU, CUDA and multi-device fits
+unchanged. Keep the scope on one thread and finish it before forking a
+process. Do not start a fit from a callback. Nested sessions raise
+`RuntimeError`. A failed fit discards its borrowed device. A subsequent
+fit can open a fresh one.
 
 #### Prediction on Vulkan
 
-Both `Model.predict` and `Model.predict_to_parquet` accept Vulkan device selectors
-for scores and raw margins. Each selected adapter must hold the model and
-at least one row of input and output. For leaf indices use
-`model.predict(data, device="vulkan", pred_leaf=True)`. The output contains
-one tree-local node index per row and tree. A multi-adapter selector keeps
-the same row order. For SHAP values and interactions, use the CPU or CUDA
-device 0. See [Prediction](#prediction).
+`Model.predict` and `Model.predict_to_parquet` default to CPU scoring.
+Pass a Vulkan selector as `device` for scores or raw margins. Each selected
+adapter must hold the model and at least one row of input and output.
+Predictions preserve input order across adapters.
+
+Use `model.predict(data, device="vulkan", pred_leaf=True)` for one tree-local
+node index per row and tree. For contributions and interactions, use the
+[SHAP options](#estimators-and-shap) with `Model.predict` on arrays or files.
+`predict_to_parquet` writes only scores or margins.
+
+#### Estimators and SHAP
+
+`FerrisBoostClassifier`, `FerrisBoostRegressor` and `FerrisBoostRanker`
+accept `gpu_memory_budget` (positive integer bytes) and `device_quantize`
+(`None`, `True` or `False`), alongside `gpu_math` and `cols_per_block`.
+Use `reg_alpha` for `alpha` in an estimator. `predict`, `predict_proba` where
+available, and `apply` use the configured backend. `n_jobs` also sets the
+prediction thread count.
+
+Estimator `predict` accepts `output_margin`, `pred_leaf`, `pred_contribs` or
+`pred_interactions`. Select at most one. For approximate contributions, set
+both `pred_contribs=True` and `approx_contribs=True`. Interactions are exact
+only. Classifiers return the requested arrays without converting them to
+class labels. `strict_shape=True` keeps the output group axis.
+
+After early stopping, estimators use the best iteration for `None` or
+`iteration_range=(0, 0)`. With a positive `begin`, `(begin, 0)` selects all
+remaining rounds. The native `Model.predict` uses all rounds by default.
+
+For a fitted Vulkan estimator `est` with at least four boosting rounds,
+compare contributions with raw margins over the same range. The end of
+the range is exclusive.
+
+```python
+options = dict(iteration_range=(1, 4), strict_shape=True)
+values = est.predict(X, pred_contribs=True, **options)
+margins = est.predict(X, output_margin=True, **options)
+```
+
+Contributions include the bias as the last entry and sum to the raw margin
+within floating-point precision. If you use `base_margin`, pass the same
+values to both calls. For `F` features, interactions return
+`(F + 1) * (F + 1)` values per row and output group. The model and one
+complete row must fit on each selected adapter. Python returns the entire
+result as a NumPy array, so split large requests into batches. For
+multi-quantile models, explanations follow the raw output order before
+the predicted quantiles are sorted. Use `output_margin=True` to compare
+the corresponding outputs. See [output shapes](#strict_shape).
+
+#### Rust without Python
+
+The default Rust build supports CPU. Enable the `vulkan` Cargo feature to
+use `ferrisboost::vulkan` without Python. The `cuda` feature is independent.
+The `python` feature includes Vulkan support.
+
+Call `ferrisboost::vulkan::devices()?` to enumerate local adapters. Use
+`device.selector()` for the selected adapter. Enumeration can fail if
+Vulkan is unavailable. Each Rust training call owns its device for that fit.
+
+Call `train` with a column-block source, labels, evaluation sets,
+a `TrainConfig` and callbacks. Use `train_weighted_with_grow_policy` to
+supply weights and a growth policy. Ranking takes one weight per query
+group. Leave `TrainConfig::histogram_backend` unset.
+
+Use `predict_selected` for dense, row-major `f32` input in model feature
+order. Choose `Output::Scores`, `Output::Margins` or `Output::Explain`
+with `ferrisboost::explain::Kind`. Rust Vulkan SHAP accepts trees through
+depth 14 with finite, nonnegative node cover. `TreeSelection::All` uses all trees. `First(n)` counts individual
+trees, while `Iterations { begin, end }` counts whole boosting rounds in
+`[begin, end)`. An end of zero means through the last round.
+
+`predict_files` accepts paths, directories and globs for CSV, CSV.gz and
+Parquet. It delivers batches in sorted, deduplicated file order and returns
+the total row count. For example, inside a function returning a `Result`
+with a fitted `model`:
+
+```rust
+use ferrisboost::vulkan::{predict_files, FileOptions, Output, TreeSelection};
+
+let options = FileOptions {
+    trees: TreeSelection::Iterations { begin: 1, end: 4 },
+    output: Output::Margins,
+    batch_rows: 512,
+    ..Default::default()
+};
+let rows = predict_files("vulkan", &model, &["data/*.parquet".into()], options,
+    |count, values| {
+        println!("{count} rows, {} margin values", values.len());
+        Ok(())
+    })?;
+```
+
+`FileOptions` uses the same tree and output choices as `predict_selected`.
+Set `header=false` for positional CSV. Supply starting margins with
+`FileMargins::Values` in row order or `FileMargins::Columns` with one
+named column per output for a named model. Leaves ignore starting margins.
+The callback borrows a flat row-major slice for each batch. A later error
+can occur after earlier batches have been delivered.
 
 ## Prediction
 
@@ -2206,7 +2364,8 @@ reference = model.predict(data, predict_threads=1)   # explicit serial path
 gpu_allowed = model.predict(data, use_gpu=True)      # CUDA build; GPU 0 when worthwhile
 ```
 
-`predict_threads=0` uses available physical CPU parallelism and keeps small workloads serial; a positive value is an explicit override. Workers own disjoint row slices and each row traverses trees in model order, so output is bit-identical across serial, explicit multi-thread, and auto CPU execution. NumPy scoring releases the Python GIL.
+`predict_threads=0` automatically selects the CPU thread count. A positive
+value sets it explicitly.
 
 ### Selecting a prediction device
 
@@ -2246,8 +2405,10 @@ stored in each tree. Predictions preserve input order.
 
 File prediction reads input in batches. `predict()` still returns a complete
 NumPy array. Use `predict_to_parquet()` to stream output batches to disk.
-If you specify `base_margin`, the reader loads the entire margin column
-or columns into host memory before scoring.
+With Vulkan, scores and raw margins read named `base_margin` columns in
+batches alongside the features. Allow room in host memory for the complete
+margin columns when using CPU or CUDA, or when requesting explanations
+or leaf indices through Python. Starting margins do not affect leaf indices.
 
 ```python
 # Single file (.parquet, .pq, .csv, or .csv.gz):
@@ -2284,11 +2445,14 @@ and `predict_to_parquet`.
 
 A model is bound to file columns by name when it has feature names, including an XGBoost model trained with `feature_names` (its JSON records no FerrisBoost schema mode; the names decide). A model without feature names that was not trained by this version of FerrisBoost (for example an XGBoost model trained on an array) is refused for file input with `ValueError`: see [An XGBoost model has no feature names](#an-xgboost-model-has-no-feature-names).
 
-Readers keep deterministic file/row order and bounded batches. In auto CPU mode, ingest and scoring share one process-visible CPU budget so `ingest_threads` and `predict_threads` do not each consume the full machine. If both are explicitly set above that budget, FerrisBoost preserves the overrides and emits an oversubscription warning. GPU file prediction keeps input in the Rust batch path and does not first materialize a full NumPy matrix.
+File prediction preserves row order within each file and processes files
+in sorted order. For automatic CPU sizing, leave `ingest_threads` and
+`predict_threads` at zero.
 
 `predict_to_parquet()` accepts a file, list of files, directory or glob.
-For arrays, use `predict()`. Scoring defaults to CPU. In 0.2.0rc1,
-select a GPU with `device="cuda:0"` or `device="vulkan"`.
+For arrays, use `predict()`. Scoring defaults to CPU. To select a GPU,
+pass a [prediction device](#selecting-a-prediction-device) such as
+`device="cuda:0"` or `device="vulkan"`.
 
 Choose a new `.parquet` or `.pq` output path. The method returns the number
 of rows written. Output uses Snappy compression and non-null `float32`
@@ -2327,26 +2491,20 @@ first_20_trees = model.predict(X_test, n_trees=20)
 rounds_10_to_19 = model.predict(X_test, iteration_range=(10, 20))
 ```
 
-`iteration_range=(begin, end)` follows XGBoost: it uses the half-open range of
-boosting **rounds** `[begin, end)`, so a multiclass model uses `num_class`
-trees per round, whereas `n_trees` counts trees. `end=0` means "to the last
-round"; a range beyond the model or with `begin > end` raises `ValueError`, and
-`begin == end` is an empty range (only `base_score`). The base prediction is
-always included. It works for arrays, files, and `predict_to_parquet`, and
-cannot be combined with `n_trees`. With `begin > 0` the call scores a copy of
-the selected trees, so repeated calls with a nonzero `begin` are best batched.
+`iteration_range=(begin, end)` selects boosting **rounds** in `[begin, end)`.
+A multiclass round contains `num_class` trees. The alternative `n_trees`
+counts individual trees. Choose only one option.
 
-On CPU, prediction scheduling metadata is initialized lazily once per model
-and reused on later calls. The first call may take longer, especially with a
-short `iteration_range`. For repeated predictions, reuse the same `Model` and
-measure the first call separately from later calls.
+For `Model.predict`, an end of zero means through the last round, so
+`(0, 0)` uses all rounds. A valid `(k, k)` with positive `k` selects no
+trees. With `output_margin=True`, this returns the supplied `base_margin`
+or the model's starting margin. Invalid ranges raise `ValueError`.
+See [estimator defaults after early stopping](#estimators-and-shap).
 
-C-contiguous input uses the direct row-major fast path. Fortran-contiguous and strided `float32` arrays are also interpreted correctly. Non-`float32` arrays must be converted explicitly with `np.asarray(..., dtype=np.float32)`. pandas `DataFrame`s and PyArrow `Table`s are accepted directly and converted to `float32` (categorical columns become the model's category codes; see [How categorical input is coded](#how-categorical-input-is-coded)). For a model trained on named columns (a DataFrame, a PyArrow table, Parquet, or a CSV with a header), their columns are matched to the model's features by name: order does not matter, extra columns are ignored, and a missing one is an error. This also applies to the explanation options (`pred_contribs`, `pred_interactions`, `pred_leaf`).
+NumPy input may be C-contiguous, Fortran-contiguous or strided. Non-`float32` arrays must be converted explicitly with `np.asarray(..., dtype=np.float32)`. pandas `DataFrame`s and PyArrow `Table`s are accepted directly and converted to `float32` (categorical columns become the model's category codes; see [How categorical input is coded](#how-categorical-input-is-coded)). For a model trained on named columns (a DataFrame, a PyArrow table, Parquet, or a CSV with a header), their columns are matched to the model's features by name: order does not matter, extra columns are ignored, and a missing one is an error. This also applies to the explanation options (`pred_contribs`, `pred_interactions`, `pred_leaf`).
 
-The first CUDA scoring call on each selected GPU initializes the CUDA
-context and uploads the model. Later calls on the same `Model` and GPU
-reuse the cached model. Staging memory is allocated per call and bounded
-by available VRAM.
+The first CUDA prediction can take longer. For repeated predictions,
+reuse the same model and device.
 
 The model exposes these properties:
 
@@ -2441,10 +2599,13 @@ It only reshapes the finished array (a view of the same values) and applies to e
 
 #### SHAP on the GPU
 
-`device="cuda"` and `device="cuda:0"` select
-CUDA GPU 0 for explanations and leaf indices. Other CUDA ordinals raise
-`NotImplementedError` for these outputs. Vulkan supports `pred_leaf=True`
-and raises `NotImplementedError` for SHAP values and interactions.
+For [Vulkan explanations](#estimators-and-shap), pass `device="vulkan"`
+or a specific Vulkan selector to `Model.predict`. You can request exact
+or approximate contributions, exact interactions or leaf indices.
+
+`device="cuda"` and `device="cuda:0"` select CUDA GPU 0 for explanations
+and leaf indices. Other CUDA ordinals raise `NotImplementedError` for
+these outputs.
 
 For nonempty inputs in CUDA builds, `use_gpu=True` selects CUDA GPU 0 for
 `pred_contribs`, `pred_interactions` and `pred_leaf`. For approximate
@@ -2461,11 +2622,24 @@ A trained `Model` exposes `objective`, `n_features`, `feature_names`,
 `num_trees`, `num_class` and `quantile_alpha`. `num_class` counts outputs.
 It is 1 for binary classification and equals the number of requested
 quantiles for multi-quantile regression. `num_trees` counts individual
-trees across all outputs. `best_iteration` and `best_score` are `None`
-when early stopping was not used. On a scikit-learn estimator, reading
-either attribute without early stopping raises `AttributeError`.
+trees across all outputs. If no early-stopping result is stored,
+`best_iteration` and `best_score` are `None` on the model and raise
+`AttributeError` on a scikit-learn estimator. Continuing training without
+early stopping preserves previously stored results.
 
-FerrisBoost saves XGBoost-compatible JSON.
+Use JSON to exchange supported `gbtree` models between FerrisBoost and
+XGBoost. You can load the same model on a different prediction device.
+
+- Use a supported objective, scalar leaves and `num_parallel_tree=1`.
+  Multiclass and multi-quantile models need one tree per output in the
+  usual output order for each round. Other multi-target models, vector
+  leaves, random forests, `dart` and `gblinear` are unsupported.
+- For file prediction and continuation from an imported XGBoost model,
+  [supply feature names](#an-xgboost-model-has-no-feature-names).
+  For arrays, keep the original feature order.
+- Model interchange does not guarantee that training independently with
+  the two libraries produces the same trees. Compare the same model and
+  iteration range. Transformed scores can differ slightly across backends.
 
 ```python
 model.save_model("model.json")
@@ -2474,26 +2648,14 @@ restored = fb.Model.load_model("model.json")
 prediction = restored.predict(X.astype(np.float32))
 ```
 
-Model save/load converts independent trees in parallel with fixed-index ordering,
-keeps single-document JSON serialization/parsing sequential, and uses bounded
-positional file I/O. Save writes and syncs a temporary file in the destination
-directory before replacing the model file. `model_io_threads=0` selects
-system-adaptive workers independently of file ingest and training threads. Small models automatically use
-one conversion worker; override per operation when needed:
+`model_io_threads=0` selects the thread count automatically, independently
+of file input and training. You can set it separately for each operation.
 
 ```python
 model.save_model("model.json", model_io_threads=2)
 restored = fb.Model.load_model("model.json", model_io_threads=2)
 ```
 
-Save/load and file ingest emit concise progress on stderr every few seconds.
-The start record shows the requested mode and resolved count, for example
-`ingest_threads=auto workers=8` or `model_io_threads=auto workers=1`. The
-model record reports the existing positional-I/O worker count; ordered tree
-conversion independently bounds the same request by tree work. Auto uses CPUs
-actually available to the process (including affinity/cgroup limits),
-independent work, and a conservative transient-memory bound. A positive value
-overrides CPU auto-selection but remains bounded by available work and memory.
 Pass `quiet=True` to suppress routine model I/O messages.
 
 XGBoost can load a model written by FerrisBoost:
@@ -2547,7 +2709,7 @@ for training and pass it directly to `model.predict` for prediction.
 
 | Parameter | Default | Notes |
 |---|---:|---|
-| `objective` | `binary:logistic` | 0.0.9: `reg:logistic`, `binary:logitraw`, `binary:hinge`, `reg:squaredlogerror`, `reg:absoluteerror`, `reg:expectileerror`, `survival:cox`, `survival:aft`; also `binary:logistic`, `reg:squarederror`, `count:poisson`, `reg:gamma`, `reg:tweedie`, `reg:pseudohubererror`, `reg:quantileerror`, `multi:softprob`, `multi:softmax`, `rank:ndcg`, `rank:pairwise`, `rank:map` |
+| `objective` | `binary:logistic` | `reg:logistic`, `binary:logitraw`, `binary:hinge`, `reg:squaredlogerror`, `reg:absoluteerror`, `reg:expectileerror`, `survival:cox`, `survival:aft`, `binary:logistic`, `reg:squarederror`, `count:poisson`, `reg:gamma`, `reg:tweedie`, `reg:pseudohubererror`, `reg:quantileerror`, `multi:softprob`, `multi:softmax`, `rank:ndcg`, `rank:pairwise`, `rank:map` |
 | `lambdarank_pair_method`, `lambdarank_num_pair_per_sample`, `lambdarank_normalization`, `lambdarank_score_normalization`, `ndcg_exp_gain` | `"topk"`, unset, `True`, `True`, `True` | Ranking objectives only; see [Learning to rank](#learning-to-rank) |
 | `lambdarank_unbiased`, `lambdarank_bias_norm` | `False`, `1.0` | Unbiased LambdaMART with position-bias estimation; see [Learning to rank](#learning-to-rank) |
 | `expectile_alpha` | `None` | Required scalar for `reg:expectileerror`, in `[0, 1]`. Arrays are unsupported |
@@ -2558,35 +2720,35 @@ for training and pass it directly to `model.predict` for prediction.
 | `aft_loss_distribution` | `"normal"` | AFT noise distribution: `"normal"`, `"logistic"`, or `"extreme"` |
 | `aft_loss_distribution_scale` | `1.0` | Positive finite AFT distribution scale |
 | `custom_objective` | `None` | An `fb.CustomObjective` descriptor for scalar regression, multiclass, or ranking. See [Custom objectives](#custom-objectives) |
-| `max_depth` | `6` | Maximum tree depth (`0..=14`). Zero makes each tree root-only |
+| `max_depth` | `6` | Maximum tree depth (`0..=14`). Zero makes each tree root-only. |
 | `max_bin` | `255` | Must be between 1 and 65535. Features with more than 255 bins use 2 bytes per value instead of 1 (CPU and GPU) |
 | `eta` | `0.3` | Alias: `learning_rate` |
 | `lambda` | `1.0` | Alias: `reg_lambda` |
 | `gamma` | `0.0` | Minimum split loss |
 | `min_child_weight` | `1.0` | Minimum child Hessian |
 | `alpha` | `0.0` | L1 regularization on leaf weights; alias: `reg_alpha` |
-| `max_delta_step` | `0.0` | Maximum absolute leaf weight before `eta` (`0` = no limit); can help logistic regression with very unbalanced classes. For `count:poisson` an unset value becomes `0.7`, for the tree and the objective alike |
+| `max_delta_step` | `0.7` for Poisson, otherwise `0.0` | Maximum absolute leaf weight before `eta`. Setting `0` disables the limit, including for Poisson |
 | `scale_pos_weight` | `1.0` | Scales gradients and Hessians for rows with label `1` for six built-in objectives. See [Regularization and class imbalance](#regularization-and-class-imbalance) for the objective list and effect on `base_score`. Custom objectives require `1` |
 | `subsample` | `1.0` | Deterministic per-tree row sampling in `(0, 1]`; rows that were not sampled do not shape the tree, but still receive its leaf values |
 | `sampling_method` | `"uniform"` | `"uniform"` or `"gradient_based"`; the latter uses current gradient/Hessian scores for row sampling; see [Gradient-based row sampling](#gradient-based-row-sampling) |
 | `colsample_bytree` | `1.0` | Deterministic per-tree feature sampling in `(0, 1]` |
 | `colsample_bylevel` | `1.0` | Per-level feature sampling in `(0, 1]` from the per-tree set; see [Feature sampling](#feature-sampling) |
 | `colsample_bynode` | `1.0` | Per-node feature sampling in `(0, 1]` from the per-level set; see [Feature sampling](#feature-sampling) |
-| `feature_weights` | `None` | 0.0.9: nonnegative feature sampling weights as a positional vector or named dictionary; see [Feature weights](#feature-weights) |
-| `cols_per_block` | automatic | Positive integer; normally leave unset. On GPU the planner considers row count, bin widths and memory. Eligible CUDA plans also use device capacity and column sampling. For CSV / CSV.gz it uses the exact count of the first reading pass, so CSV and the equivalent Parquet get the same plan |
+| `feature_weights` | `None` | nonnegative feature sampling weights as a positional vector or named dictionary; see [Feature weights](#feature-weights) |
+| `cols_per_block` | automatic | Positive integer. Leave unset to choose the block size automatically for the data and device |
 | `nthread` | `0` | Alias `n_jobs`. Zero uses the available physical cores. In `fb.train` use a non-negative value. Only the scikit-learn estimators translate negative `n_jobs` to zero |
 | `device` | `"cpu"` | Use `"cpu"` for CPU training. Select one CUDA GPU with `"cuda"` (ordinal 0) or `"cuda:N"`. `fb.train` also accepts `"gpu"` for ordinal 0. Vulkan accepts `"vulkan"`, `"vulkan:N"` or a list of distinct local indices such as `"vulkan:0,1"`. See [Train on GPU](#train-on-gpu) |
 | `gpu_memory_budget` | automatic | Positive bytes per selected GPU for training. CUDA reserves headroom and rejects layout overrides that exceed an explicit budget. Vulkan limits live training buffers per adapter and can stream blocks when the cache cannot fit. Driver memory can raise total usage above the budget |
-| `gpu_math` | `"exact"` | CUDA supports `"exact"` (CPU parity) and deterministic `"fast"` for [supported objectives](#cuda-training). Vulkan supports only `"exact"` |
-| `device_quantize` | `True` on CUDA | CUDA fixed-point gradient/Hessian quantization. Required for CUDA `"fast"`. On Vulkan, leave unset for automatic selection or set `False` for host quantization. Feature binning stays on the host |
-| `hist_streams` | automatic | CUDA staging slots depend on pending transfers and available VRAM. Override with `1` or `2` |
+| `gpu_math` | `"exact"` | Vulkan supports only `"exact"`. CUDA supports `"exact"` (CPU parity) and deterministic `"fast"` for [supported objectives](#cuda-training) |
+| `device_quantize` | `True` on CUDA, automatic on Vulkan | Selects where to quantize gradients and Hessians. CUDA Fast requires `True`. On Vulkan, omit it for automatic selection, use `False` for the host or `True` to require [device quantization](#training-and-sampling) on one or more compatible local adapters at depths 0 through 14. Every selected adapter must qualify. CPU training rejects `True` |
+| `hist_streams` | automatic | CUDA only. Set `1` or `2` to override automatic selection |
 | `resident_blocks` | automatic | CUDA column blocks kept resident, limited to the physical block count. `0` means pure streaming. Larger values reduce repeated uploads and must fit an explicit `gpu_memory_budget` |
 | `hist_nodes_per_batch` | automatic | CUDA batch limit from 1 to 32. Set 1 to disable batching. See [CUDA training](#cuda-training) |
 | `ingest_threads` | `0` (auto) | Process-visible CPUs, independent work, and memory bound file ingest; independent of `nthread` |
 | `model_io_threads` | `0` (auto) | Work/memory-bound ordered tree conversion and model-file I/O; JSON parse/dump remains serial |
 | `grow_policy` | `depthwise` | `depthwise` grows in node order by level, `lossguide` splits the highest-gain eligible leaf, and `symmetric` uses one shared split per level. See [Tree growth and feature interactions](#tree-growth-and-feature-interactions) |
 | `max_leaves` | `0` | Total leaves per tree. Zero adds no cap and one makes each tree root-only. `symmetric` adds only whole levels |
-| `interaction_constraints` | `None` | 0.0.9: allowed feature groups by index or name |
+| `interaction_constraints` | `None` | allowed feature groups by index or name |
 | `seed` | `0` | Alias: `random_state` |
 | `base_score` | Objective default | Starting prediction in the objective's output space. An explicit scalar applies to every output. See [Starting prediction](#starting-prediction-base_score) for defaults and units |
 | `cache_budget_bytes` | automatic | Quantized Parquet feature-block cache budget; supports lists, directories, and globs; zero forces spill. Does not bound total RSS or GPU memory (see [Control the Parquet quantized cache](#control-the-parquet-quantized-cache)) |
@@ -2631,8 +2793,10 @@ column names for multi-output models) and `device`. See [Selecting a prediction 
 
 ### The label argument has the wrong type
 
-- NumPy or PyArrow input: pass an array-like label vector.
-- Parquet or CSV path: pass the label column name as a string.
+- For NumPy, pandas or PyArrow input, pass an array-like label vector.
+- For Parquet or CSV with headers, pass a column name.
+- For headerless CSV, use `header=False` and a zero-based integer column index.
+- For AFT, supply [both label bounds](#survival-objectives) in place of `label`.
 
 ### Prediction rejects the input dtype
 
@@ -2693,8 +2857,11 @@ booster.save_model("model_named.json")
 `rank:ndcg`, `rank:pairwise` and `rank:map` raise `ValueError` (asking for
 `qid=` / `group=`) when neither `qid` nor `group` is given (a `qid` column name for file input), when `qid` is
 not sorted along the rows, when group sizes do not add up to the row count, or
-when the weights are not one per query group. Validation sets need
-`eval_qid` / `eval_group` too. See [Learning to rank](#learning-to-rank).
+when the weights are not one per query group. For in-memory validation,
+supply `eval_qid` or `eval_group`. For files, pass the training `qid` column
+name (zero-based index for headerless CSV). Validation reuses that column.
+File inputs reject `group`, `eval_qid` and `eval_group`.
+See [Learning to rank](#learning-to-rank).
 
 ### A multiclass objective is missing `num_class`
 
@@ -2751,8 +2918,8 @@ or a sorted list such as `[0.1, 0.5, 0.9]`.
   Negative, fractional, or larger codes are rejected; re-encode the categories
   compactly. A feature can have at most 65,534 categories.
 - `... is a category dtype` / `... is a dictionary type`: set
-  `params["enable_categorical"] = True` (or declare the column with
-  `feature_types`) so a categorical column is never trained as one by accident.
+  `params["enable_categorical"] = True` for pandas categorical columns and
+  PyArrow dictionary columns. Declaring `feature_types` alone is insufficient.
 - `feature_types` must have one `"c"` or `"q"` per feature; for files it counts
   feature columns only (not the label or weight column).
 - `... was inferred as Utf8; only numeric columns are supported ...` (CSV):
@@ -2828,11 +2995,10 @@ uv run --no-sync maturin develop --release --features "cuda,python,pyo3/extensio
 Run `fb.list_gpus()` to check which selectors this process can see.
 For Vulkan adapter details, use `fb.vulkan_devices()`.
 
-If `predict` or `predict_to_parquet` rejects the `device` keyword, check that
-the installed build supports explicit prediction devices. For Vulkan, install the
-[release candidate](#install), check the system Vulkan
-loader and GPU driver, then call `fb.vulkan_devices()`. Select each listed
-index at most once. CUDA accepts only one ordinal per call.
+If `predict` or `predict_to_parquet` rejects the `device` keyword, check the
+[installed version](#install). For Vulkan, check the system loader and GPU
+driver, then call `fb.vulkan_devices()`. Select each listed index at most
+once. CUDA accepts only one ordinal per call.
 See [Selecting a prediction device](#selecting-a-prediction-device).
 
 ### Header and label specification mismatch
@@ -2848,3 +3014,7 @@ In positional mode (`header=False`), test CSV files must contain exactly `model.
 ### max_depth is out of range
 
 `max_depth` must be an integer between 0 and 14 (`0 <= max_depth <= 14`). Depth 0 produces a root-only tree.
+
+[^wsl]: In WSL, Vulkan availability depends on the driver exposed to Linux.
+    Some configurations can experience delays when GPU resources are released.
+    Check device discovery in that environment before training.

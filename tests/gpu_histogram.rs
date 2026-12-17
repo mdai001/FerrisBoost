@@ -3018,6 +3018,16 @@ fn gpu_fast_per_row_margins_initialize_the_device_prediction() {
             ha.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
             hb.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
         );
+        // A repeated device fill must overwrite all class-major slices,
+        // preserving the sign bit even when the value compares equal to zero.
+        let reset: Vec<f32> = (0..k)
+            .map(|i| if i % 2 == 0 { -0.0 } else { 0.0 })
+            .collect();
+        a.init_fast_math(&labels, Some(&weights), &reset).unwrap();
+        a.sync_prediction_to_host(&mut ha).unwrap();
+        for (column, value) in ha.chunks_exact(n_rows).zip(reset) {
+            assert!(column.iter().all(|x| x.to_bits() == value.to_bits()));
+        }
         // Wrong length is an explicit error.
         assert!(make()
             .init_fast_math_rows(&labels, Some(&weights), &rows[1..])

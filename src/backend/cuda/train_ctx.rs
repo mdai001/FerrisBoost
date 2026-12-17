@@ -19,8 +19,8 @@
 
 use anyhow::{bail, ensure, Context, Result};
 use cudarc::driver::{
-    sys, CudaEvent, CudaFunction, CudaSlice, CudaStream, HostSlice, LaunchConfig, PinnedHostSlice,
-    PushKernelArg, SyncOnDrop,
+    sys, CudaEvent, CudaFunction, CudaSlice, CudaStream, DevicePtrMut, HostSlice, LaunchConfig,
+    PinnedHostSlice, PushKernelArg, SyncOnDrop,
 };
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -666,7 +666,8 @@ pub struct GpuTrainCtx {
     host_budget: GpuHostMemoryBudget,
     buf: Mutex<GpuBuffers>,
     hist_slots: Vec<Mutex<GpuHistBuffers>>,
-    hist_slot_pool: HistSlotPool,
+    hist_slot_pool: Option<HistSlotPool>,
+    staging_slots: usize,
     hist_stream_count: usize,
     resident_block_count: usize,
     split_parent_capacity: usize,
@@ -1256,6 +1257,14 @@ impl GpuTrainCtx {
         if !matches!(hist_stream_count, 1 | 2) {
             bail!("hist_streams must be 1 or 2, got {hist_stream_count}");
         }
+        // Scheduling concurrency is independent of staging storage. Every
+        // resident block already owns a stream and a complete histogram slot.
+        let staging_slots = crate::gpu_mem_plan::staging_slots(
+            hist_stream_count as u64,
+            resident_block_count as u64,
+            n_blocks as u64,
+        ) as usize;
+        let slot_count = staging_slots + resident_block_count;
         let hist_nodes_per_batch = packed
             .and_then(|plan| {
                 if config.hist_nodes_per_batch.is_some()
@@ -1267,7 +1276,7 @@ impl GpuTrainCtx {
                     max_hist_bins,
                     max_block_feats,
                     n_blocks,
-                    hist_stream_count,
+                    staging_slots,
                     hist_nodes_per_batch,
                     MAX_HIST_NODES_PER_BATCH,
                 )
@@ -1293,8 +1302,8 @@ impl GpuTrainCtx {
         // 必须在任何共享 CudaSlice 分配之前进入 multi-stream mode。
         // cudarc 只会在分配当下为 slice 创建 read/write events；顺序反了，
         // gpair/rows 就没有跨 stream 依赖，测试可能偶然通过但真实训练会竞态。
-        let mut hist_streams = Vec::with_capacity(hist_stream_count);
-        for slot in 0..hist_stream_count {
+        let mut hist_streams = Vec::with_capacity(slot_count);
+        for slot in 0..slot_count {
             hist_streams.push(
                 state
                     .ctx
@@ -1412,8 +1421,9 @@ impl GpuTrainCtx {
             && !config.node_feature_masks
             && resident_block_count < n_blocks;
         let score_slots = if stream_scores { hist_stream_count } else { 0 };
-        let mut hist_slots = Vec::with_capacity(hist_stream_count);
-        for (slot, hist_stream) in hist_streams.into_iter().enumerate() {
+        let mut hist_slots = Vec::with_capacity(slot_count);
+        let mut streams = hist_streams.into_iter();
+        for (slot, hist_stream) in streams.by_ref().take(staging_slots).enumerate() {
             let bins = hist_stream
                 .alloc_zeros::<u8>(bins_len.max(1))
                 .with_context(|| format!("allocate histogram slot {slot} column-block buffer"))?;
@@ -1483,11 +1493,7 @@ impl GpuTrainCtx {
                 resident_width: BinWidth::U8,
             }));
         }
-        for cache_slot in 0..resident_block_count {
-            let hist_stream = state
-                .ctx
-                .new_stream()
-                .with_context(|| format!("create resident block stream {cache_slot}"))?;
+        for (cache_slot, hist_stream) in streams.enumerate() {
             let bins = hist_stream
                 .alloc_zeros::<u8>(bins_len.max(1))
                 .with_context(|| format!("allocate resident block {cache_slot} buffer"))?;
@@ -1663,7 +1669,7 @@ impl GpuTrainCtx {
             } + fast_weight_bytes,
             multiclass_bytes,
             rank_bytes,
-            hist_streams: hist_stream_count + resident_block_count,
+            hist_streams: slot_count,
             gpair_bytes: n_rows * 2 * 8,
             row_idx_bytes: n_rows * 4,
             partition_out_bytes: n_rows * 4,
@@ -1687,16 +1693,16 @@ impl GpuTrainCtx {
                 + (n_part_blocks + n_part_offsets * 2 + n_part_descriptors) * 4
                 + MAX_LEVEL_NODES * 2 * 4,
             partition_col_bytes: n_rows * shape.max_cell_bytes,
-            block_bins_bytes: bins_len * (hist_stream_count + resident_block_count),
-            hist_bytes: hist_words
-                * 8
-                * hist_nodes_per_batch
-                * (hist_stream_count + resident_block_count),
+            block_bins_bytes: bins_len * slot_count,
+            hist_bytes: hist_words * 8 * hist_nodes_per_batch * slot_count,
             split_cache_bytes: if split_cache_enabled {
-                score_slots * crate::gpu_mem_plan::streaming_score_bytes(
-                    max_block_feats as u64, hist_nodes_per_batch as u64,
-                ) as usize + resident_block_count
-                    * (cache_hist_bytes
+                score_slots
+                    * crate::gpu_mem_plan::streaming_score_bytes(
+                        max_block_feats as u64,
+                        hist_nodes_per_batch as u64,
+                    ) as usize
+                    + resident_block_count
+                        * (cache_hist_bytes
                         + (max_block_feats * hist_nodes_per_batch * 64).max(1)
                         // feats + enabled + monotone(各 4 B)
                         + max_block_feats.max(1) * 12
@@ -1729,14 +1735,12 @@ impl GpuTrainCtx {
                 0
             },
             hist_nodes_batch_idx_bytes: if batch_capable {
-                batch_idx_len * 4 * (hist_stream_count + resident_block_count)
+                batch_idx_len * 4 * slot_count
             } else {
                 0
             },
-            offsets_bytes: offsets_len * 4 * (hist_stream_count + resident_block_count),
-            hist_feature_select_bytes: max_block_feats.max(1)
-                * 4
-                * (hist_stream_count + resident_block_count),
+            offsets_bytes: offsets_len * 4 * slot_count,
+            hist_feature_select_bytes: max_block_feats.max(1) * 4 * slot_count,
             prediction_bytes: n_rows * 4,
         };
         // ⚠️ **预算必须report实际分配的东西,不能按公式猜。**
@@ -1744,11 +1748,7 @@ impl GpuTrainCtx {
 
         // pinned 暂存(每 slot 两块)。之前这里恒按 `use_pinned × bins_len ×
 
-        let pinned_col_slots = if pinned_col_staging {
-            hist_stream_count + resident_block_count
-        } else {
-            0
-        };
+        let pinned_col_slots = if pinned_col_staging { slot_count } else { 0 };
         let host_budget = GpuHostMemoryBudget {
             block_bins_bytes: pinned_col_slots * bins_len.max(1),
             gpair_bytes: usize::from(use_pinned) * n_rows * 2 * 8,
@@ -1865,7 +1865,8 @@ impl GpuTrainCtx {
                 gpair_host,
             }),
             hist_slots,
-            hist_slot_pool: HistSlotPool::new(hist_stream_count),
+            hist_slot_pool: (staging_slots > 0).then(|| HistSlotPool::new(staging_slots)),
+            staging_slots,
             hist_stream_count,
             resident_block_count,
             n_blocks,
@@ -3161,50 +3162,37 @@ impl GpuTrainCtx {
         let pred = pred_resident
             .as_mut()
             .context("fast pred buffer not allocated")?;
-        // class-major:第 k 个 n 长切片填第 k 类的 base margin(单输出 K = 1)。
-        // 用一块固定大小的 host 块分段上传,而不是物化 n 长的 host 数组 ——
-        // 后者在 margin 不是 +0.0 时(比如 logit(0.5) = −0.0)会实打实占用
-        // 4 B/行的常驻内存。值逐元素相同,结果不变。
-        const FILL_CHUNK: usize = 1 << 20;
-        if let FastInit::PerRow(rows) = init {
-            // Per-row margins are already class-major on the host: upload in
-            // chunks straight from the caller's slice (no staging copy).
-            let mut start = 0usize;
-            while start < rows.len() {
-                let end = (start + FILL_CHUNK).min(rows.len());
-                let mut dst = pred.slice_mut(start..end);
-                self.stream
-                    .memcpy_htod(&rows[start..end], &mut dst)
-                    .context("per-row initial prediction H2D")?;
-                self.stream
-                    .synchronize()
-                    .context("sync per-row initial prediction H2D")?;
-                start = end;
+        match init {
+            FastInit::PerRow(rows) => {
+                // The caller already owns one contiguous class-major slice.
+                if !rows.is_empty() {
+                    self.stream
+                        .memcpy_htod(rows, pred)
+                        .context("per-row initial prediction H2D")?;
+                }
             }
-            self.stream
-                .synchronize()
-                .context("wait for fast-math initialization")?;
-            return Ok(());
-        }
-        let FastInit::PerOutput(margins) = init else {
-            unreachable!("PerRow handled above")
-        };
-        for (k, &margin) in margins.iter().enumerate() {
-            let chunk = vec![margin; FILL_CHUNK.min(self.n_rows).max(1)];
-            let mut start = 0usize;
-            while start < self.n_rows {
-                let end = (start + FILL_CHUNK).min(self.n_rows);
-                let mut dst = pred.slice_mut(k * self.n_rows + start..k * self.n_rows + end);
-                self.stream
-                    .memcpy_htod(&chunk[..end - start], &mut dst)
-                    .context("initial prediction H2D")?;
-                // 可分页源上的 H2D 是同步的,复用 chunk 安全;显式同步保证这一点
-                // 不依赖 driver 的实现细节。
-                self.stream
-                    .synchronize()
-                    .context("sync initial prediction H2D")?;
-                start = end;
+            FastInit::PerOutput(margins) if self.n_rows != 0 => {
+                self.stream.context().bind_to_thread()?;
+                for (k, &margin) in margins.iter().enumerate() {
+                    let start = k * self.n_rows;
+                    let mut dst = pred.slice_mut(start..start + self.n_rows);
+                    let (ptr, _written) = dst.device_ptr_mut(&self.stream);
+                    // SAFETY: the f32 view owns exactly n_rows aligned words.
+                    // Record its write event after enqueueing on the same stream.
+                    // A word fill preserves every bit, including negative zero.
+                    unsafe {
+                        sys::cuMemsetD32Async(
+                            ptr,
+                            margin.to_bits(),
+                            self.n_rows,
+                            self.stream.cu_stream(),
+                        )
+                    }
+                    .result()
+                    .context("fill initial prediction")?;
+                }
             }
+            FastInit::PerOutput(_) => {}
         }
         self.stream
             .synchronize()
@@ -3798,12 +3786,16 @@ impl GpuTrainCtx {
         );
 
         let (slot_index, lease) = if block_index < self.resident_block_count {
-            (self.hist_stream_count + block_index, None)
+            (self.staging_slots + block_index, None)
         } else {
             if block_payload.is_none() {
                 return Ok(None);
             }
-            let lease = self.hist_slot_pool.acquire()?;
+            let lease = self
+                .hist_slot_pool
+                .as_ref()
+                .context("nonresident block outside a fully resident layout")?
+                .acquire()?;
             (lease.index, Some(lease))
         };
         let mut slot = self.hist_slots[slot_index]
@@ -4012,7 +4004,7 @@ impl GpuTrainCtx {
         if block_index >= self.resident_block_count {
             return Ok(None);
         }
-        let slot_index = self.hist_stream_count + block_index;
+        let slot_index = self.staging_slots + block_index;
         let slot = self.hist_slots[slot_index]
             .lock()
             .map_err(|_| anyhow::anyhow!("GPU histogram slot {slot_index} poisoned"))?;
@@ -4075,7 +4067,7 @@ impl GpuTrainCtx {
         // Slots before the core buffers, in ascending order (same order as
         // every other path that holds both).
         for &block in blocks {
-            let slot_index = self.hist_stream_count + block;
+            let slot_index = self.staging_slots + block;
             let slot = self.hist_slots[slot_index]
                 .lock()
                 .map_err(|_| anyhow::anyhow!("GPU histogram slot {slot_index} poisoned"))?;

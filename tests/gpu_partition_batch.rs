@@ -310,6 +310,15 @@ fn resident_partition_batch_matches_stable_cpu_rows_and_rejects_invalid_levels()
     // always column-major.
     let bins = bins_for(N_ROWS, N_FEATURES);
     let ctx = make_context(N_ROWS, N_FEATURES, 1, 1);
+    assert_eq!(ctx.budget().block_bins_bytes, N_ROWS * N_FEATURES);
+    let offsets: Vec<u32> = (0..=N_FEATURES).map(|f| (4 * f) as u32).collect();
+    assert!(ctx
+        .block_session_resident(1, N_ROWS, N_FEATURES, &offsets, None)
+        .unwrap()
+        .is_none());
+    assert!(ctx
+        .block_session(1, &bins, N_ROWS, N_FEATURES, &offsets, None)
+        .is_err());
     assert_partition_scratch_budget(&ctx, N_ROWS);
     seed_resident(&ctx, 0, N_ROWS, N_FEATURES, &bins);
 

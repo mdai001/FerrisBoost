@@ -1,28 +1,17 @@
-"""ferrisboost —— 列分块的梯度提升树,数值对齐 XGBoost。
+"""FerrisBoost trains gradient-boosted trees from files or in-memory data.
 
-参数名沿用 XGBoost 的写法,数据入口按自己的数据流设计:**没有 DMatrix**。
-那个对象模型不可变、假设全量入内存,正是这个项目要摆脱的东西。
-
-    import ferrisboost as fb
-    import numpy as np
-
-    model = fb.train({"max_depth": 6, "eta": 0.3, "objective": "binary:logistic",
-                      "eval_metric": ["logloss", "auc"]},
-                     X, label=y, weight=w, num_boost_round=100,
-                     evals=[(Xv, yv, wv, "valid")], early_stopping_rounds=10)
-    model.save_model("m.json")     # XGBoost 能加载
-    fb.Model.load_model("m.json")  # 也能读 XGBoost 训的
-
-这一层只做参数解析、dtype 归一化和输入分发,**不碰任何数值**。
-内置数值计算在 Rust/CUDA 中;自定义 metric 只将整批用户函数留在 Python。
-内置路径的正确性由测试验证 —— `python/tests/test_bit_exact.py` 就是守这条的:
-同一份 fixture 从 Python 训出来,预测值要和基准逐位相同。
+Use train for fitting and Model.load_model for compatible JSON models.
+CPU is the default. Select CUDA or experimental Vulkan explicitly for GPU
+training or prediction. Use list_gpus() to discover local GPU selectors.
 """
+
 
 from __future__ import annotations
 
 import os
 import sys
+import threading
+from contextlib import contextmanager
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
 import numpy as np
@@ -30,8 +19,37 @@ import numpy as np
 from . import _core
 from ._core import CustomMetric, CustomObjective, Model
 
-__all__ = ["train", "Model", "CustomMetric", "CustomObjective", "vulkan_devices", "list_gpus", "__version__"]
+__all__ = ["train", "Model", "CustomMetric", "CustomObjective", "vulkan_devices", "vulkan_training_session", "list_gpus", "__version__"]
 __version__ = _core.__version__
+
+
+_training_scope = threading.local()
+
+
+@contextmanager
+def vulkan_training_session():
+    """Reuse one compatible Vulkan device across sequential fits.
+
+    Only single-device Vulkan training on the calling thread participates.
+    Each fit starts with fresh data and model state. The scope releases its
+    idle device on exit, including when training raises. Do not fork inside
+    the scope or start another fit in a callback.
+
+    Example
+    -------
+    with vulkan_training_session():
+        first = train({"device": "vulkan"}, x, y)
+        second = train({"device": "vulkan"}, x2, y2)
+    """
+    if getattr(_training_scope, "session", None) is not None:
+        raise RuntimeError("Vulkan training sessions cannot be nested")
+    session = _core._VulkanTrainingSession()
+    _training_scope.session = session
+    try:
+        yield
+    finally:
+        del _training_scope.session
+        session.close()
 
 
 def list_gpus() -> list[dict[str, str | None]]:
@@ -195,6 +213,19 @@ _UNIMPLEMENTED = {
 }
 
 
+def _device_quantize(value: Any) -> bool:
+    if not isinstance(value, (bool, np.bool_)):
+        raise ValueError("device_quantize must be True, False or None")
+    return bool(value)
+
+
+def _gpu_memory_budget(value: Any) -> int:
+    if (isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer))
+            or value <= 0):
+        raise ValueError("gpu_memory_budget must be a positive integer number of bytes")
+    return int(value)
+
+
 def _normalize_params(params: Mapping[str, Any], num_boost_round: int) -> dict[str, Any]:
     out = dict(_DEFAULTS)
     for key, value in dict(params).items():
@@ -284,9 +315,7 @@ def _normalize_params(params: Mapping[str, Any], num_boost_round: int) -> dict[s
             " (depth 14 fills all 8192 slots)"
         )
     if out["gpu_memory_budget"] is not None:
-        out["gpu_memory_budget"] = int(out["gpu_memory_budget"])
-        if out["gpu_memory_budget"] <= 0:
-            raise ValueError("gpu_memory_budget must be a positive integer number of bytes")
+        out["gpu_memory_budget"] = _gpu_memory_budget(out["gpu_memory_budget"])
     if out["gpu_math"] is not None:
         out["gpu_math"] = str(out["gpu_math"])
         if out["gpu_math"] not in ("exact", "fast"):
@@ -295,7 +324,9 @@ def _normalize_params(params: Mapping[str, Any], num_boost_round: int) -> dict[s
                 " fast does not guarantee byte-identical CPU/GPU models"
             )
     if out["device_quantize"] is not None:
-        out["device_quantize"] = bool(out["device_quantize"])
+        out["device_quantize"] = _device_quantize(out["device_quantize"])
+        if out["device_quantize"] and out["device"] in (None, "cpu"):
+            raise ValueError("device_quantize=True requires a CUDA or Vulkan training device")
     if out["num_class"] is not None:
         if isinstance(out["num_class"], bool) or int(out["num_class"]) != out["num_class"]:
             raise ValueError(f"num_class must be an integer, got {out['num_class']!r}")
@@ -1164,6 +1195,26 @@ def train(
     的 float32 值,±inf 和保留的 f32::MAX 会报错。**模型里不保存 `missing`**(XGBoost
     也不存),预测时要传同一个 `missing`。类别列的整数码同样受它影响。
 
+    `gpu_memory_budget` is a positive integer byte budget per selected GPU
+    for training buffers. Driver memory and prediction allocations are outside
+    that budget. `hist_streams`, `resident_blocks` and `hist_nodes_per_batch`
+    control CUDA training only. Vulkan selects its settings automatically.
+
+    Vulkan supports only `gpu_math="exact"`, the default. Only CUDA
+    supports `gpu_math="fast"`. On Vulkan, leave `device_quantize` unset
+    for automatic selection or set it to `False` for host quantization.
+    Setting `device_quantize=True` requires every selected GPU to
+    quantize gradients and Hessians while preserving Exact mode. Select
+    one or more Vulkan GPUs and set `max_depth` from 0 through 14. Columns can
+    stream in blocks if the row buffers and one working block fit the GPU
+    budget. Unsupported explicit requests raise an error.
+
+    Explicit device quantization supports numeric and categorical features,
+    single and multiple outputs, depthwise, loss-guided and symmetric growth,
+    monotone and interaction constraints, `alpha`, `max_delta_step`, and
+    column sampling by tree, level or node. Row sampling can be uniform or
+    gradient-based. Custom objectives compute derivatives on the host.
+
     Learning to rank (`rank:ndcg` / `rank:pairwise` / `rank:map`): give the query
     groups with `qid` (one query id per row, rows sorted by it) or `group` (the size
     of every group, array inputs only); for Parquet / CSV files `qid` is a **column
@@ -1202,6 +1253,9 @@ def train(
     # Keep Vulkan optional and release idle prediction buffers ahead of GPU planning.
     if p["device"] not in (None, "cpu"):
         _core._drain_vulkan()
+        scope = getattr(_training_scope, "session", None)
+        if scope is not None and p["device"].startswith("vulkan") and "," not in p["device"]:
+            p["_vulkan_session"] = scope
     k_out = _num_outputs(p)
     specs = _as_path_specs(data)
     aft = p["objective"] == "survival:aft"

@@ -888,9 +888,8 @@ pub struct TrainConfig {
     pub histogram_backend: Option<Box<dyn hist::HistogramBackend>>,
     pub params: TrainParams,
     pub objective: Objective,
-    /// Optional scalar derivative provider. Currently uses squared-error
-    /// metadata (identity prediction, RMSE default metric), CPU or CUDA exact.
-    /// Defaults to a zero intercept unless base_score is explicitly supplied.
+    /// Batched custom derivatives for scalar, multiclass or ranking objectives.
+    /// Callbacks run on the host for CPU, CUDA Exact or Fast, and Vulkan Exact.
     pub custom_objective: Option<Box<dyn crate::custom_objective::CustomObjective>>,
     /// Suppress normal runtime summaries. Explicit profiling remains controlled
     /// by `FB_PROFILE` and is intentionally independent.
@@ -1669,6 +1668,14 @@ fn train_with_backend(
     cfg.objective.validate_labels(labels, "training set")?;
     cfg.objective.validate_params()?;
     let fast_requested = cfg.params.gpu_math == crate::types::GpuMath::Fast;
+    let vulkan = cfg
+        .histogram_backend
+        .as_deref()
+        .is_some_and(|b| b.is_vulkan());
+    crate::ensure_input!(
+        !vulkan || !fast_requested,
+        "Vulkan supports only gpu_math='exact'. Use CUDA for gpu_math='fast'"
+    );
     let rank_grad = match (ranking, cfg.group_ptr.as_deref()) {
         (Some((kind, params)), Some(groups)) if cfg.custom_objective.is_none() => Some(
             crate::rank::RankGradient::new(kind, params, labels, groups, group_weights)?,
@@ -1691,6 +1698,8 @@ fn train_with_backend(
         }
     }
     let num_class = cfg.objective.num_outputs();
+    // An explicit Vulkan request must never take the host-only multi-output path.
+    let require_device_quant = vulkan && cfg.params.device_quantize == Some(true);
     validate_start_margins(cfg, source, evals)?;
     // 多分类:每类一个 base margin。用户给了 base_score 就每类都用它
     // (XGBoost 把标量复制成 K 份),否则按类别频率估计。
@@ -2249,15 +2258,18 @@ fn train_with_backend(
             cfg.objective,
             Objective::Logistic | Objective::LogisticRegression | Objective::LogisticRaw
         )
-        && grad_weights.is_none()
         && cfg.params.sampling_method == crate::types::SamplingMethod::Uniform
-        && cfg.params.subsample < 1.0
         && cfg.params.device_quantize != Some(false)
         && source.has_resident_columns()
         && cfg.histogram_backend.as_deref().is_some_and(|b| {
-            b.defer_quantization(n) && b.supports_packed_logistic(n) && !b.device_leaf_updates()
+            (vulkan || (cfg.params.subsample < 1.0 && grad_weights.is_none()))
+                && b.defer_quantization(n)
+                && b.supports_packed_logistic(n)
+                && !b.device_leaf_updates()
         })
+        && grad_weights.is_none_or(|w| w.iter().all(|&v| v == 1.0))
         && labels.iter().all(|&y| y == 0.0 || y == 1.0);
+    let omit_last_delta = vulkan && packed_logistic && !shares_training;
     // A training-set metric needs fresh host margins after every tree.
     // Independent validation has separate predictions and can still run.
     let margin_backend = cfg.histogram_backend.as_deref().filter(|b| {
@@ -2266,13 +2278,7 @@ fn train_with_backend(
             && cfg.params.n_rounds > 1
             && b.resident_margins(true, n.saturating_mul(cfg.params.n_rounds))
     });
-    struct MarginFit<'a>(&'a dyn hist::HistogramBackend);
-    impl Drop for MarginFit<'_> {
-        fn drop(&mut self) {
-            let _ = self.0.end_margins(None);
-        }
-    }
-    let _margin_fit = margin_backend.map(MarginFit);
+    let margin_fit = MarginFit(margin_backend);
     // The exact-mode delta is downloaded when the next gradient pass needs
     // it, or immediately when this round monitors the training margins.
     let mut pending_delta = false;
@@ -2333,6 +2339,10 @@ fn train_with_backend(
                 .histogram_backend
                 .as_deref()
                 .is_some_and(|backend| backend.defer_quantization(n));
+        anyhow::ensure!(
+            !require_device_quant || deferred,
+            "Vulkan device_quantize=True requires capable devices and max_depth 0..=14"
+        );
         let use_margins = deferred
             && margin_backend.is_some_and(|b| {
                 b.resident_margins(round == 0, n.saturating_mul(cfg.params.n_rounds))
@@ -2543,7 +2553,9 @@ fn train_with_backend(
         // `known_root_sum`:根节点的和已经顺手求出(device 量化、或 host 转定点
         // 那一趟);`host_nonzero`:host 转定点时记下的非零行位图。
         let (quantizer, fixed, known_root_sum, host_nonzero) = if deferred {
-            let mask = (uniform_rate < 1.0).then(|| {
+            // The sampled command also computes exact logistic pairs and bounds.
+            // At rate one threshold_for returns u64::MAX, accepting every row.
+            let mask = (packed.is_some() || use_margins || uniform_rate < 1.0).then(|| {
                 (
                     crate::subsample::threshold_for(uniform_rate),
                     cfg.params.seed,
@@ -2552,12 +2564,17 @@ fn train_with_backend(
             });
             (
                 TreeQuantization::Deferred {
+                    require_device_quant,
                     gradients: match packed {
                         None if use_margins => DeferredGradients::Margins {
                             labels,
                             first: round == 0,
+                            omit_delta: omit_last_delta && round + 1 == cfg.params.n_rounds,
                         },
-                        Some(words) => DeferredGradients::Logistic(words),
+                        Some(words) => DeferredGradients::Logistic {
+                            words,
+                            omit_delta: omit_last_delta && round + 1 == cfg.params.n_rounds,
+                        },
                         None => DeferredGradients::Pairs(std::mem::take(&mut gpair_f32)),
                     },
                     mask,
@@ -2758,7 +2775,9 @@ fn train_with_backend(
         }
     }
 
-    if pending_delta && !fast_math {
+    // Fast also enqueues terminal leaf writes. Surface asynchronous errors
+    // before completing the fit, including when a callback stops it early.
+    if pending_delta {
         gpu.as_ref()
             .expect("pending delta requires CUDA")
             .wait_for_prediction_delta()?;
@@ -2821,6 +2840,7 @@ fn train_with_backend(
             eprintln!("TRAIN_SOURCE block_reads={}", after.saturating_sub(before));
         }
     }
+    margin_fit.finish()?;
     Ok(model)
 }
 
@@ -3055,6 +3075,19 @@ fn train_multiclass_rounds(
     let split_classes = |m: &[f32], rows: usize| -> Vec<Vec<f32>> {
         m.chunks_exact(rows).map(<[f32]>::to_vec).collect()
     };
+    let explicit_pairs = cfg.params.device_quantize == Some(true)
+        && cfg
+            .histogram_backend
+            .as_deref()
+            .is_some_and(|b| b.is_vulkan());
+    crate::ensure_input!(
+        !explicit_pairs
+            || cfg
+                .histogram_backend
+                .as_deref()
+                .is_some_and(|b| b.defer_quantization(n)),
+        "Vulkan device_quantize=True requires capable devices and max_depth 0..=14"
+    );
     let mut class_preds: Vec<Vec<f32>> = if fast_math {
         Vec::new()
     } else if let Some(m) = &cfg.base_margin {
@@ -3150,64 +3183,98 @@ fn train_multiclass_rounds(
             // 掩码与求 scale 的 max 合成一趟(见 `mask_and_bounds`)。
             let sample_quant_wall = round_wall.timer(RoundStep::SampleQuant, None);
             let uniform_rate = prepare_row_sampling(gpair_f32, cfg, tree_index, fast_math)?;
-            let (quantizer, fixed, dev_root_sum, host_nonzero) =
-                if fast_math && cfg.custom_objective.is_none() {
-                    // ⚠️ **不保证 CPU/GPU 逐字节相同**,这是 `gpu_math="fast"` 的定义。
-                    // 行采样在 gradient kernel 里完成;prediction 的更新是另一个
-                    // kernel、无条件执行 —— 采样掩码不是预测掩码。
-                    let ctx = gpu.expect("fast_math implies a GPU context");
-                    let _t = prof::Timer::new(&prof::QUANTIZE);
-                    let (q, root, _ms) = if multi_quantile {
-                        ctx.fast_multiquantile_gradient_and_quantize(
-                            class,
-                            cfg.objective
-                                .quantile_alphas()
-                                .expect("multi quantile")
-                                .as_slice()[class],
-                            crate::subsample::threshold_for(uniform_rate),
-                            cfg.params.seed,
-                            tree_index,
-                        )?
-                    } else {
-                        ctx.fast_multiclass_gradient_and_quantize(
-                            class,
-                            crate::subsample::threshold_for(uniform_rate),
-                            cfg.params.seed,
-                            tree_index,
-                        )?
-                    };
-                    (q, Vec::new(), Some(root), None)
-                } else if device_quant {
-                    let ctx = gpu.expect("device_quant implies a GPU context");
-                    let _t = prof::Timer::new(&prof::QUANTIZE);
-                    let (q, root, _ms) = ctx.upload_and_quantize_gpair_sampled(
-                        gpair_f32,
-                        crate::subsample::threshold_for(uniform_rate),
-                        cfg.params.seed,
-                        tree_index,
-                    )?;
-                    (q, Vec::new(), Some(root), None)
+            let (quantization, fixed, dev_root_sum, host_nonzero) = if explicit_pairs {
+                // Exact objectives retain their host rounding and class order.
+                // Transfer each output once, then use the single-output device
+                // quantizer, resident root and all-row traversal.
+                let pairs = if cfg.custom_objective.is_some() {
+                    gpair_f32.to_vec()
                 } else {
-                    pool.install(|| {
-                        let mask = (uniform_rate < 1.0).then(|| {
+                    std::mem::take(&mut native_pairs)
+                };
+                (
+                    TreeQuantization::Deferred {
+                        require_device_quant: true,
+                        gradients: DeferredGradients::Pairs(pairs),
+                        mask: (uniform_rate < 1.0).then(|| {
                             (
                                 crate::subsample::threshold_for(uniform_rate),
                                 cfg.params.seed,
                                 tree_index,
                             )
-                        });
-                        let (max_grad, max_hess, _) = {
-                            let _t = prof::Timer::new(&prof::SAMPLE);
-                            mask_and_bounds(gpair_f32, mask)
-                        };
+                        }),
+                        report: round == 0 && class == 0 && prof::enabled(),
+                    },
+                    Vec::new(),
+                    None,
+                    None,
+                )
+            } else {
+                let (q, fixed, dev_root_sum, host_nonzero) =
+                    if fast_math && cfg.custom_objective.is_none() {
+                        // ⚠️ **不保证 CPU/GPU 逐字节相同**,这是 `gpu_math="fast"` 的定义。
+                        // 行采样在 gradient kernel 里完成;prediction 的更新是另一个
+                        // kernel、无条件执行 —— 采样掩码不是预测掩码。
+                        let ctx = gpu.expect("fast_math implies a GPU context");
                         let _t = prof::Timer::new(&prof::QUANTIZE);
-                        let quantizer = GradQuantizer::try_from_bounds(max_grad, max_hess, n)?;
-                        // 定点缓冲在各类、各轮之间复用(见 `quantize_host`)。
-                        let mut fixed = std::mem::take(&mut fixed_buf);
-                        let (root, nonzero) = quantize_host(gpair_f32, &quantizer, &mut fixed);
-                        Ok::<_, anyhow::Error>((quantizer, fixed, Some(root), Some(nonzero)))
-                    })?
-                };
+                        let (q, root, _ms) = if multi_quantile {
+                            ctx.fast_multiquantile_gradient_and_quantize(
+                                class,
+                                cfg.objective
+                                    .quantile_alphas()
+                                    .expect("multi quantile")
+                                    .as_slice()[class],
+                                crate::subsample::threshold_for(uniform_rate),
+                                cfg.params.seed,
+                                tree_index,
+                            )?
+                        } else {
+                            ctx.fast_multiclass_gradient_and_quantize(
+                                class,
+                                crate::subsample::threshold_for(uniform_rate),
+                                cfg.params.seed,
+                                tree_index,
+                            )?
+                        };
+                        (q, Vec::new(), Some(root), None)
+                    } else if device_quant {
+                        let ctx = gpu.expect("device_quant implies a GPU context");
+                        let _t = prof::Timer::new(&prof::QUANTIZE);
+                        let (q, root, _ms) = ctx.upload_and_quantize_gpair_sampled(
+                            gpair_f32,
+                            crate::subsample::threshold_for(uniform_rate),
+                            cfg.params.seed,
+                            tree_index,
+                        )?;
+                        (q, Vec::new(), Some(root), None)
+                    } else {
+                        pool.install(|| {
+                            let mask = (uniform_rate < 1.0).then(|| {
+                                (
+                                    crate::subsample::threshold_for(uniform_rate),
+                                    cfg.params.seed,
+                                    tree_index,
+                                )
+                            });
+                            let (max_grad, max_hess, _) = {
+                                let _t = prof::Timer::new(&prof::SAMPLE);
+                                mask_and_bounds(gpair_f32, mask)
+                            };
+                            let _t = prof::Timer::new(&prof::QUANTIZE);
+                            let quantizer = GradQuantizer::try_from_bounds(max_grad, max_hess, n)?;
+                            // 定点缓冲在各类、各轮之间复用(见 `quantize_host`)。
+                            let mut fixed = std::mem::take(&mut fixed_buf);
+                            let (root, nonzero) = quantize_host(gpair_f32, &quantizer, &mut fixed);
+                            Ok::<_, anyhow::Error>((quantizer, fixed, Some(root), Some(nonzero)))
+                        })?
+                    };
+                (
+                    TreeQuantization::Ready(q),
+                    fixed,
+                    dev_root_sum,
+                    host_nonzero,
+                )
+            };
             drop(native_pairs);
             if let (Some(ctx), false) = (gpu, device_quant) {
                 ctx.upload_gpair(&fixed)?;
@@ -3232,7 +3299,7 @@ fn train_multiclass_rounds(
                     &fixed,
                     dev_root_sum,
                     host_nonzero,
-                    TreeQuantization::Ready(quantizer),
+                    quantization,
                     if fast_math {
                         &mut no_host_pred
                     } else {
@@ -3308,7 +3375,7 @@ fn train_multiclass_rounds(
             break;
         }
     }
-    if pending_last_output {
+    if pending_last_output || (fast_math && cfg.params.n_rounds != 0) {
         gpu.expect("pending delta requires CUDA")
             .wait_for_prediction_delta()?;
     }
@@ -3855,6 +3922,21 @@ fn resident_gradient_bytes(rows: usize) -> u128 {
     rows as u128 * std::mem::size_of::<GradPairFixed>() as u128
 }
 
+// One metadata buffer serves both the level and the all-row traversal.
+// A full binary tree with a final split frontier of P has at most 4P-1
+// nodes (including leaves). Traversal writes six words per node.
+pub(crate) fn resident_metadata_bytes(rows: u128, peak: u128) -> u128 {
+    let level = 64 + 4 * 12 + rows * 4 + peak * 32;
+    let traversal = 16 + 24 * (4 * peak).saturating_sub(1);
+    level.max(traversal)
+}
+
+#[test]
+fn metadata_fits_deep_trees_and_large_row_sets() {
+    assert_eq!(resident_metadata_bytes(256, 128), 16 + 24 * 511);
+    assert_eq!(resident_metadata_bytes(100_000, 32), 112 + 400_000 + 1024);
+}
+
 fn resident_work_fits(
     rows: usize,
     range: usize,
@@ -3893,10 +3975,35 @@ fn resident_work_fits_separates_storage_range_from_total_budget() {
     }
 }
 
+struct MarginFit<'a>(Option<&'a dyn hist::HistogramBackend>);
+impl MarginFit<'_> {
+    fn finish(mut self) -> anyhow::Result<()> {
+        if let Some(backend) = self.0.take() {
+            backend.end_margins(None)?;
+        }
+        Ok(())
+    }
+}
+impl Drop for MarginFit<'_> {
+    fn drop(&mut self) {
+        // Preserve the original error on an early return or unwind.
+        if let Some(backend) = self.0.take() {
+            let _ = backend.end_margins(None);
+        }
+    }
+}
+
 enum DeferredGradients<'a> {
-    Margins { labels: &'a [f32], first: bool },
+    Margins {
+        labels: &'a [f32],
+        first: bool,
+        omit_delta: bool,
+    },
     Pairs(Vec<GradPair>),
-    Logistic(Vec<u32>),
+    Logistic {
+        words: Vec<u32>,
+        omit_delta: bool,
+    },
 }
 
 impl DeferredGradients<'_> {
@@ -3906,7 +4013,7 @@ impl DeferredGradients<'_> {
             Self::Margins { labels, .. } => {
                 compute_gradients(predictions, labels, Objective::Logistic, 0.0)
             }
-            Self::Logistic(words) => words
+            Self::Logistic { words, .. } => words
                 .into_par_iter()
                 .map(|word| {
                     crate::objective::logistic_pair(
@@ -3922,6 +4029,7 @@ impl DeferredGradients<'_> {
 enum TreeQuantization<'a> {
     Ready(GradQuantizer),
     Deferred {
+        require_device_quant: bool,
         gradients: DeferredGradients<'a>,
         mask: Option<(u64, u64, u64)>,
         report: bool,
@@ -4045,40 +4153,75 @@ fn build_tree(
     let mut cache_shapes = Vec::new();
     // A block must keep both histogram generations until its last level.
     let deferred = matches!(quantization, TreeQuantization::Deferred { .. });
+    let require_device_quant = matches!(
+        quantization,
+        TreeQuantization::Deferred {
+            require_device_quant: true,
+            ..
+        }
+    );
     let level_eligible = cfg.histogram_backend.is_some()
         && gpu.is_none()
         && comm.size() == 1
         && grow_policy == GrowPolicy::Depthwise
-        && (1..=10).contains(&p.max_depth)
+        && (1..=crate::types::MAX_DEPTH_LIMIT).contains(&p.max_depth)
+        && (p.max_depth <= 10
+            || (p.gpu_memory_budget.is_some()
+                && cfg
+                    .histogram_backend
+                    .as_deref()
+                    .is_some_and(|b| b.is_vulkan())))
         && p.alpha == 0.0
         && p.max_delta_step == 0.0
         && !p.has_monotone()
         && !cuts.has_categorical()
         && interactions.is_none()
         && nested.is_none();
-    // Deeper trees use bounded streaming tiles only. Keep the full-block
-    // resident frontier and its memory model limited to eight levels.
+    // Host-managed row spans can also consume device-resident winners.
+    // Plan all physical columns up front so later masks cannot grow the scratch.
+    let rule_plan = !level_eligible
+        && cfg
+            .histogram_backend
+            .as_deref()
+            .is_some_and(|b| b.is_vulkan())
+        && gpu.is_none()
+        && comm.size() == 1
+        && matches!(grow_policy, GrowPolicy::Depthwise | GrowPolicy::Symmetric)
+        && (1..=crate::types::MAX_DEPTH_LIMIT).contains(&p.max_depth)
+        && p.gpu_memory_budget.is_some()
+        && !plans.is_empty()
+        && all_block_feats.iter().all(|fs| {
+            fs.iter()
+                .all(|&f| !cuts.is_categorical(f) || cuts.n_bins(f) <= 256)
+        })
+        && plans
+            .iter()
+            .all(|plan| !plan.hist_feats.is_empty() && plan.hist_offsets.last() != Some(&0));
+    // Keep the automatic deep path on bounded streaming tiles. An explicit
+    // resident request must fit the complete frontier, including both arenas.
+    let allow_resident = p.max_depth <= 8 || require_device_quant || rule_plan;
     let mut margin_spare = usize::MAX;
     // An explicit or driver-derived budget caps the entire fit. Descriptor
     // range is a separate constraint on each buffer, including shared pairs.
     let (range, partition_bytes) = match (
-        level_eligible,
+        level_eligible || rule_plan,
         p.gpu_memory_budget,
         cfg.histogram_backend.as_deref(),
     ) {
-        (true, Some(_), Some(b)) if p.max_depth <= 8 => {
+        (true, Some(_), Some(b)) if allow_resident => {
             b.resident_limits(source.n_rows(), 1 << (p.max_depth - 1))
         }
         _ => (96 << 20, 0),
     };
-    let resident_level_eligible = level_eligible
-        && p.max_depth <= 8
+    let resident_budget = p.gpu_memory_budget.unwrap_or(512 << 20);
+    let resident_fits = (level_eligible || rule_plan)
+        && allow_resident
         && {
             let max_nodes = 1u128 << (p.max_depth - 1);
             resident_work_fits(
                 source.n_rows(),
                 range,
-                p.gpu_memory_budget.unwrap_or(512 << 20),
+                resident_budget,
                 plans.iter().map(|plan| {
                     let hist = u128::from(*plan.hist_offsets.last().unwrap()) * 16 * max_nodes;
                     let columns = source.n_rows() as u128
@@ -4093,7 +4236,10 @@ fn build_tree(
             let peak = 1u128 << (p.max_depth - 1);
             // The row arena and count staging are shared too. Retain
             // the existing conservative per-block alignment allowance.
-            let mut bytes = resident_gradient_bytes(source.n_rows()) + 8 * rows + 1024;
+            let mut bytes = resident_gradient_bytes(source.n_rows()) + 8 * rows + 8 * peak.max(128);
+            if peak > 128 && 8 * rows + 4 * peak > range as u128 {
+                return false;
+            }
             if partition_bytes != 0 {
                 bytes += partition_bytes as u128 + 4096;
             }
@@ -4113,16 +4259,21 @@ fn build_tree(
                 let bins = feats.iter().map(|&f| cuts.n_bins(f) as u128).sum::<u128>();
                 let hist = bins * 16 * peak;
                 let data = rows * columns * cuts.block_width(feats).bytes() as u128;
+                let winners = peak * (columns.min(512) + 1) * 64;
+                if winners > range as u128 {
+                    return false;
+                }
                 bytes += data
                     + (2 * columns + 1) * 4
-                    + rows * 4 // block-local row metadata only
-                    + 112
-                    + peak * 32
+                    + resident_metadata_bytes(rows, peak)
                     + hist
                     + hist / 2
-                    + peak * (columns.min(512) + 1) * 64
+                    + winners
                     + 7 * 4096;
-                if bytes > budget as u128 || hist.max(data) > range as u128 || columns > 65535 {
+                if bytes > budget as u128
+                    || hist.max(data).max(resident_metadata_bytes(rows, peak)) > range as u128
+                    || columns > 65535
+                {
                     return false;
                 }
                 cache_shapes.push((feats.len(), bins as usize));
@@ -4131,10 +4282,18 @@ fn build_tree(
             true
         });
 
+    // Gradient residency is independent of feature residency. The tiled and
+    // per-block builders can share one fixed-pair buffer with host row spans.
+    let resident_level_eligible = resident_fits && level_eligible;
+    let blocked = require_device_quant && !resident_level_eligible;
     let mut t = Tree::default();
     let setup_timer = prof::Timer::new(&prof::TREE_SETUP);
-    // Wait for the memory plan. Non-resident or unsupported trees must
-    // still have their host gradients for bounded streaming and fallback.
+    if blocked {
+        anyhow::ensure!(
+            resident_budget >= source.n_rows().saturating_mul(16),
+            "Vulkan device_quantize=True needs gpu_memory_budget for fixed gradient pairs"
+        );
+    }
     let mut fallback = Vec::new();
     if deferred {
         if let Some(started) = begin_started.take() {
@@ -4144,32 +4303,37 @@ fn build_tree(
     let deferred_quant_started = (deferred && round_wall.enabled).then(std::time::Instant::now);
     let mut device_root = None;
     let mut live_margins = false;
+    let mut omit_delta = false;
     let (quantizer, gpair, known_root_sum, host_nonzero) = match quantization {
         TreeQuantization::Ready(q) => (q, gpair, known_root_sum, host_nonzero),
         TreeQuantization::Deferred {
             gradients,
             mask,
             report,
+            ..
         } => {
             let _timer = prof::Timer::new(&prof::QUANTIZE);
             let rows = match &gradients {
                 DeferredGradients::Pairs(pairs) => pairs.len(),
                 DeferredGradients::Margins { labels, .. } => labels.len(),
-                DeferredGradients::Logistic(words) => words.len(),
+                DeferredGradients::Logistic { words, .. } => words.len(),
             };
             let backend = cfg
                 .histogram_backend
                 .as_deref()
-                .filter(|_| resident_level_eligible);
+                .filter(|_| resident_level_eligible || blocked);
             let resident = backend.filter(|b| {
-                source.has_resident_columns() && !b.device_leaf_updates() && !plans.is_empty()
+                !blocked
+                    && source.has_resident_columns()
+                    && !b.device_leaf_updates()
+                    && !plans.is_empty()
             });
             let sampled = match (resident, mask) {
                 (Some(b), Some((threshold, seed, tree))) => {
                     let key = crate::subsample::tree_key(seed, tree);
                     match &gradients {
                         DeferredGradients::Pairs(pairs) => b.sample_root(pairs, threshold, key)?,
-                        DeferredGradients::Margins { labels, first } => {
+                        DeferredGradients::Margins { labels, first, .. } => {
                             if plans.len() <= 2
                                 && plans.iter().all(|p| !p.compact)
                                 && (!*first
@@ -4180,15 +4344,24 @@ fn build_tree(
                                 None
                             }
                         }
-                        DeferredGradients::Logistic(words) => {
-                            b.sample_logistic_root(words, threshold, key)?
+                        DeferredGradients::Logistic {
+                            words,
+                            omit_delta: last,
+                        } => {
+                            let root = b.sample_logistic_root(words, threshold, key)?;
+                            omit_delta = *last && root.is_some();
+                            root
                         }
                     }
                 }
                 _ => None,
             };
-            if matches!(&gradients, DeferredGradients::Margins { .. }) {
+            if let DeferredGradients::Margins {
+                omit_delta: last, ..
+            } = &gradients
+            {
                 live_margins = sampled.is_some();
+                omit_delta = *last && live_margins;
                 if !live_margins {
                     cfg.histogram_backend
                         .as_deref()
@@ -4232,7 +4405,9 @@ fn build_tree(
             }
             if let Some((root, active)) = staged {
                 anyhow::ensure!(active <= rows, "invalid device root length");
-                device_root = Some(active);
+                if !blocked {
+                    device_root = Some(active);
+                }
                 (q, gpair, Some(root), None)
             } else if let Some((root, words)) = backend
                 .map(|b| b.quantize_pairs(input, &q))
@@ -4257,6 +4432,10 @@ fn build_tree(
                     }),
                 )
             } else {
+                anyhow::ensure!(
+                    !require_device_quant,
+                    "Vulkan device_quantize=True requested but the device declined fixed-point quantization"
+                );
                 let (root, bits) = quantize_host(input, &q, &mut fallback);
                 (q, fallback.as_slice(), Some(root), Some(bits))
             }
@@ -4360,36 +4539,66 @@ fn build_tree(
         (None, _) => Vec::new(),
     };
 
+    let rule_level = if rule_plan && resident_fits {
+        let peak = 1usize << (p.max_depth - 1);
+        let cols = all_block_feats.iter().map(Vec::len).max().unwrap_or(0);
+        let bytes = 4 * (4 + cols + peak * (2 + cols.div_ceil(32)));
+        let width = all_block_feats
+            .iter()
+            .flatten()
+            .map(|&f| cuts.n_bins(f) as usize)
+            .max()
+            .unwrap_or(0);
+        let bins = cache_shapes
+            .iter()
+            .map(|&(_, bins)| bins)
+            .max()
+            .unwrap_or(0);
+        // The ordinary partitioner retains host-visible rows and one column.
+        margin_spare >= bytes + source.n_rows() * 10 + 8 * 4096
+            && cfg.histogram_backend.as_deref().unwrap().begin_rules(
+                gpair,
+                bytes,
+                width,
+                bins,
+                all_block_feats.len(),
+            )?
+    } else {
+        false
+    };
+
     // All root and streaming jobs for this tree use the same quantized pairs.
     // Plan the whole frontier before materializing any source columns. A
     // declined plan uses ordinary streaming for every block of this tree.
-    let stream_level =
-        if let Some(backend) = cfg.histogram_backend.as_deref().filter(|_| level_eligible) {
-            let stream_blocks: Vec<_> = if level_eligible
-                && !resident_level_eligible
-                && p.gpu_memory_budget.is_some()
-                && p.max_depth >= 2
-            {
-                plans
-                    .iter()
-                    .map(|plan| (plan.physical, plan.hist_offsets.as_slice()))
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            // Only immutable, full-width physical sources have stable column IDs.
-            // Compact disk blocks must continue to read just the selected columns.
-            let stream_columns = (!stream_blocks.is_empty()
-                && source.has_resident_columns()
-                && !supports_cols
-                && all_block_feats
-                    .iter()
-                    .all(|f| cuts.block_width(f).bytes() == 2))
-            .then(|| all_block_feats.iter().map(|f| f.len()).sum());
-            backend.begin_tree(gpair, &stream_blocks, stream_columns)?
+    let stream_level = if let Some(backend) = cfg.histogram_backend.as_deref().filter(|_| {
+        level_eligible
+            && (!blocked || p.max_depth >= 2 && p.gpu_memory_budget.is_some() && !plans.is_empty())
+    }) {
+        let stream_blocks: Vec<_> = if level_eligible
+            && !resident_level_eligible
+            && p.gpu_memory_budget.is_some()
+            && p.max_depth >= 2
+        {
+            plans
+                .iter()
+                .map(|plan| (plan.physical, plan.hist_offsets.as_slice()))
+                .collect()
         } else {
-            false
+            Vec::new()
         };
+        // Only immutable, full-width physical sources have stable column IDs.
+        // Compact disk blocks must continue to read just the selected columns.
+        let stream_columns = (!stream_blocks.is_empty()
+            && source.has_resident_columns()
+            && !supports_cols
+            && all_block_feats
+                .iter()
+                .all(|f| cuts.block_width(f).bytes() == 2))
+        .then(|| all_block_feats.iter().map(|f| f.len()).sum());
+        backend.begin_tree(gpair, &stream_blocks, stream_columns)?
+    } else {
+        false
+    };
     if grow_policy == GrowPolicy::LossGuide {
         if let Some(started) = begin_started.take() {
             round_wall.record(RoundStep::Begin, started.elapsed());
@@ -4830,6 +5039,54 @@ fn build_tree(
                     validate_planned_block(source, plan, block)?;
                 }
                 let width = *plan.hist_offsets.last().unwrap() as usize;
+                if rule_level {
+                    let (rows, nodes, totals) = level_inputs()?;
+                    let bounds: Vec<_> = level.iter().map(|node| node.bounds).collect();
+                    let allowed = |i, feat| {
+                        enum_features(i).is_none_or(|set| set.binary_search(&feat).is_ok())
+                    };
+                    let spec = hist::SplitRules {
+                        ids: &plan.hist_feats,
+                        categories: cuts.categorical_flags(),
+                        bounds: &bounds,
+                        allowed: &allowed,
+                        params: p,
+                        symmetric,
+                    };
+                    let cache = if depth == 0 && !plan.compact && source.has_resident_columns() {
+                        cache_shapes.get(phys).copied()
+                    } else {
+                        None
+                    };
+                    let candidates = cfg.histogram_backend.as_deref().unwrap().rule_level(
+                        phys,
+                        depth as usize,
+                        cache,
+                        block.map(|b| b.bins()),
+                        selected_local,
+                        &plan.hist_offsets,
+                        &rows,
+                        &nodes,
+                        &totals,
+                        [q.grad_scale().recip(), q.hess_scale().recip()],
+                        spec,
+                    )?;
+                    anyhow::ensure!(candidates.len() == level.len(), "wrong rule winner count");
+                    let result = if symmetric {
+                        let c: Vec<_> = candidates.into_iter().flatten().collect();
+                        anyhow::ensure!(
+                            c.is_empty() || c.len() == level.len(),
+                            "incomplete symmetric Vulkan packets"
+                        );
+                        BlockSplits::Symmetric((!c.is_empty()).then(|| split::LevelSplit {
+                            score: c.iter().map(|s| f64::from(s.gain)).sum(),
+                            candidates: c,
+                        }))
+                    } else {
+                        BlockSplits::Independent(candidates)
+                    };
+                    return Ok((Vec::new(), result));
+                }
                 if (resident_level_eligible || stream_level) && (depth == 0 || resident_parent) {
                     if let Some(backend) = cfg.histogram_backend.as_deref() {
                         let (packed_rows, node_meta, totals) = level_inputs()?;
@@ -4892,6 +5149,12 @@ fn build_tree(
                         );
                     }
                 }
+                // A declined root may use build() only while both host inputs
+                // are live. CUDA has its own block session below.
+                anyhow::ensure!(
+                    gpu.is_some() || (!device_spans && (blocked || !gpair.is_empty())),
+                    "histogram backend declined a level with device-owned rows or gradient pairs"
+                );
                 // 要相减的槽位先放个空壳,缓冲在下面 subtract 那一趟才分配。
                 // 原来这里给每个槽位都分配 + 清零一个完整直方图,相减节点
                 // 那一半分配完立刻被扔掉。
@@ -5178,7 +5441,7 @@ fn build_tree(
                     }
                 }
             }
-            if resident_level_eligible && resident_parent {
+            if (resident_level_eligible || rule_level) && resident_parent {
                 return run(None, None);
             }
             // Check the dedicated resident slot before asking the source to
@@ -5462,12 +5725,16 @@ fn build_tree(
                         // Device spans require host columns for the final
                         // prediction update, including when tiles are cached.
                         && source.has_resident_columns()
-                        && (resident_level_eligible || stream_level)
+                        && (resident_level_eligible || stream_level || rule_level)
                         && !hists.is_empty()
                         && hists.iter().all(Vec::is_empty))
                 {
                     let mut jobs = Vec::with_capacity(nodes.len());
-                    for (span, split) in &nodes {
+                    let winners = chosen
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, c)| c.as_ref().map(|_| i));
+                    for ((span, split), node_index) in nodes.iter().zip(winners) {
                         let (block, local) = plans
                             .iter()
                             .find_map(|plan| {
@@ -5484,7 +5751,13 @@ fn build_tree(
                             u32::try_from(span.len)?,
                             split.bin as u32,
                             split.missing_left as u32,
-                            0,
+                            // A nonzero token points to the original node's
+                            // categorical winner, even after leaf pruning.
+                            if split.cats.is_some() {
+                                (1 << 31) | u32::try_from(node_index + 1)?
+                            } else {
+                                0
+                            },
                         ]);
                     }
                     let backend = cfg
@@ -5847,16 +6120,22 @@ fn build_tree(
             .expect("device leaf updates require a histogram backend")
             .finish_leaf_updates(predictions)?;
     } else if drop_zero_rows || device_spans {
+        // A final accepted logistic root has no further gradient consumer.
+        // Separate eval sets traverse the finished tree in the outer loop.
+        // Monitored training margins and declined roots still need the update.
+        if omit_delta && device_spans {
+            return Ok(t);
+        }
         // Numeric resident trees can reuse physical column slots to route
         // every row, including those dropped by gradient sampling.
         if device_spans
-            && deferred
-            && resident_level_eligible
+            && ((deferred && resident_level_eligible) || rule_level)
             && !stream_level
             && plans.len() <= 2
             && plans.iter().all(|plan| !plan.compact)
         {
             let mut nodes = Vec::with_capacity(t.nodes.len());
+            let mut masks = Vec::<u32>::new();
             for (i, node) in t.nodes.iter().enumerate() {
                 if node.is_leaf {
                     nodes.push([u32::MAX, node.leaf_value.to_bits(), 0, 0, 0, 0]);
@@ -5871,22 +6150,32 @@ fn build_tree(
                                 .map(|s| (p.physical, s))
                         })
                         .context("missing feature")?;
+                    let (cut, route) = if let Some(bits) = &sp.cats {
+                        let offset = masks.len();
+                        for &word in bits.words64() {
+                            masks.extend([word as u32, (word >> 32) as u32]);
+                        }
+                        (offset as u32, 2 | sp.missing_left as u32)
+                    } else {
+                        (sp.bin as u32, sp.missing_left as u32)
+                    };
                     nodes.push([
                         block as u32,
                         slot as u32,
-                        sp.bin as u32,
-                        sp.missing_left as u32,
+                        cut,
+                        route,
                         node.left as u32,
                         node.right as u32,
                     ]);
                 }
             }
-            if cfg
-                .histogram_backend
-                .as_deref()
-                .unwrap()
-                .update_from_bins(&mut nodes, predictions)?
-            {
+            let backend = cfg.histogram_backend.as_deref().unwrap();
+            let updated = if rule_level {
+                backend.update_from_rules(&mut nodes, &masks, predictions)?
+            } else {
+                backend.update_from_bins(&mut nodes, predictions)?
+            };
+            if updated {
                 return Ok(t);
             }
         }
@@ -7325,7 +7614,7 @@ mod tests {
         }
     }
 
-    /// `max_depth` 的公开契约是 **1..=14**,两个后端同一个数。
+    /// `max_depth` 的公开契约是 **0..=14**，所有后端共用，深度 0 仅保留根节点。
     ///
     /// 上限卡在 GPU:`part_totals` 由 `MAX_LEVEL_NODES = 8192` 兜着,
     /// partition 跑第 `0..max_depth-1` 层,第 L 层最多 `2^L` 个节点,
@@ -7421,6 +7710,139 @@ mod tests {
     use crate::types::{Bin, MISSING_BIN};
 
     const MISSING: f32 = f32::NAN;
+
+    // The default level() declines the root. Only the first two cases
+    // should reach build(), with a complete set of host pairs and row IDs.
+    enum DecliningBackend {
+        Host,
+        DeferredHost,
+        DeviceRoot,
+        DeviceBitmap,
+    }
+
+    #[test]
+    fn margin_cleanup_propagates_once_and_preserves_prior_errors() {
+        struct Failing(std::sync::atomic::AtomicUsize);
+        impl hist::HistogramBackend for Failing {
+            fn build(
+                &self,
+                _: crate::bins::BinSlice<'_>,
+                _: Option<&[usize]>,
+                _: &[u32],
+                _: &[GradPairFixed],
+                _: &mut [(&[RowId], &mut [GradPairFixed])],
+            ) -> anyhow::Result<()> {
+                unreachable!()
+            }
+            fn end_margins(&self, _: Option<&mut [f32]>) -> anyhow::Result<()> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                anyhow::bail!("cleanup failed")
+            }
+        }
+        let backend = Failing(Default::default());
+        let finish = |fail: bool| -> anyhow::Result<()> {
+            let guard = MarginFit(Some(&backend));
+            anyhow::ensure!(!fail, "training failed");
+            guard.finish()
+        };
+        assert_eq!(finish(false).unwrap_err().to_string(), "cleanup failed");
+        assert_eq!(finish(true).unwrap_err().to_string(), "training failed");
+        assert_eq!(backend.0.load(std::sync::atomic::Ordering::Relaxed), 2);
+    }
+
+    impl hist::HistogramBackend for DecliningBackend {
+        fn defer_quantization(&self, _rows: usize) -> bool {
+            !matches!(self, Self::Host)
+        }
+
+        fn quantize_root(
+            &self,
+            pairs: &[GradPair],
+            q: &GradQuantizer,
+        ) -> anyhow::Result<Option<(GradPairFixed, usize)>> {
+            Ok(matches!(self, Self::DeviceRoot).then(|| {
+                let (root, _) = quantize_host(pairs, q, &mut Vec::new());
+                (root, pairs.len())
+            }))
+        }
+
+        fn quantize_pairs(
+            &self,
+            pairs: &[GradPair],
+            q: &GradQuantizer,
+        ) -> anyhow::Result<Option<(GradPairFixed, Vec<u64>)>> {
+            Ok(matches!(self, Self::DeviceBitmap).then(|| {
+                let (root, bits) = quantize_host(pairs, q, &mut Vec::new());
+                (root, bits.words)
+            }))
+        }
+
+        fn build(
+            &self,
+            data: crate::bins::BinSlice<'_>,
+            selected: Option<&[usize]>,
+            offsets: &[u32],
+            pairs: &[GradPairFixed],
+            targets: &mut [(&[RowId], &mut [GradPairFixed])],
+        ) -> anyhow::Result<()> {
+            assert!(matches!(self, Self::Host | Self::DeferredHost));
+            assert!(selected.is_none());
+            crate::with_bins!(data, |bins| {
+                for (rows, out) in targets {
+                    hist::build(
+                        bins,
+                        pairs.len(),
+                        offsets.len() - 1,
+                        offsets,
+                        pairs,
+                        Some(*rows),
+                        out,
+                    );
+                }
+            });
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn custom_histograms_keep_host_fallback_without_vulkan_policy() {
+        let (x, y, rows, cols) = tiny_fixture();
+        let src = DenseSource::from_row_major(&x, rows, cols, 16, cols);
+        let mut cfg = TrainConfig::new(params(2, 2), Objective::SquaredError);
+        cfg.params.cols_per_block = cols;
+        cfg.params.nthread = 1;
+        let expected = train(&src, &y, &[], &cfg, &mut [], &Local).unwrap();
+        cfg.params.device_quantize = Some(true);
+        for math in [crate::types::GpuMath::Exact, crate::types::GpuMath::Fast] {
+            cfg.params.gpu_math = math;
+            for backend in [DecliningBackend::Host, DecliningBackend::DeferredHost] {
+                cfg.histogram_backend = Some(Box::new(backend));
+                let model = train(&src, &y, &[], &cfg, &mut [], &Local).unwrap();
+                for row in x.chunks_exact(cols) {
+                    assert_eq!(
+                        model.predict_margin(row).to_bits(),
+                        expected.predict_margin(row).to_bits()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn declined_level_rejects_device_only_inputs() {
+        let (x, y, rows, cols) = tiny_fixture();
+        let src = DenseSource::from_row_major(&x, rows, cols, 16, cols);
+        let mut cfg = TrainConfig::new(params(2, 1), Objective::SquaredError);
+        cfg.params.cols_per_block = cols;
+        cfg.params.nthread = 1;
+        for backend in [DecliningBackend::DeviceRoot, DecliningBackend::DeviceBitmap] {
+            cfg.histogram_backend = Some(Box::new(backend));
+            let error = train(&src, &y, &[], &cfg, &mut [], &Local)
+                .err()
+                .expect("device-only inputs cannot fall back to build()");
+            assert!(format!("{error:#}").contains("device-owned rows or gradient pairs"));
+        }
+    }
 
     fn params(max_depth: u32, n_rounds: usize) -> TrainParams {
         TrainParams {

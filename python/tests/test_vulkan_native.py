@@ -590,29 +590,38 @@ def test_resident_training_margins(adapter, tmp_path, capfd, monkeypatch, cross_
     if cross_limit:
         # These negative rows cross the lookup boundary after one tree.
         base[(x[:, 0] < -1) & (np.arange(n) % 3 == 0)] = -15.999
-    params = dict(device=adapter, objective="binary:logistic", gpu_math="exact",
+    params = dict(objective="binary:logistic", gpu_math="exact",
                   max_depth=3, max_bin=63, cols_per_block=8, seed=105,
                   subsample=0.6, colsample_bytree=1.0, nthread=2)
     monkeypatch.setenv("FB_VULKAN_PROFILE", "1")
     monkeypatch.setenv("FB_VULKAN_LEAF", "0")
     monkeypatch.setenv("FB_VULKAN_QUANTIZE", "1")
     models = []
-    for mode in ("0", "1"):
+    for device, mode in (("cpu", "0"), (adapter, "0"), (adapter, "1")):
         monkeypatch.setenv("FB_VULKAN_RESIDENT_MARGINS", mode)
-        model = fb.train(params.copy(), x, label=y, base_margin=base.copy(),
+        model = fb.train(dict(params, device=device), x, label=y, base_margin=base.copy(),
                          num_boost_round=5, quiet=True)
         log = capfd.readouterr().err
+        init = [line for line in log.splitlines() if "vk_profile margin_init " in line]
         if mode == "1":
+            # Heterogeneous margins require both arrays to be written by the host.
+            size = base.nbytes + y.nbytes
+            assert init in (
+                [f"vk_profile margin_init upload_bytes={size} fill_bytes=0 mapped_bytes=0"],
+                [f"vk_profile margin_init upload_bytes=0 fill_bytes=0 mapped_bytes={size}"],
+            ), log
             steps = 1 if cross_limit else 5
             recovery = n * 4 if cross_limit else 0
-            assert (f"resident_margins samples={steps} updates={steps} "
+            # A declined next root needs the preceding update for recovery.
+            updates = steps if cross_limit else steps - 1
+            assert (f"resident_margins samples={steps} updates={updates} "
                     f"init_bytes={n * 8} recovery_bytes={recovery}") in log, log
         else:
-            assert "resident_margins samples=" not in log
-        path = tmp_path / f"resident-{mode}.json"
+            assert not init and "resident_margins samples=" not in log, log
+        path = tmp_path / f"resident-{device.split(':')[0]}-{mode}.json"
         model.save_model(str(path), quiet=True)
         models.append((path.read_bytes(), model.predict(x, output_margin=True).tobytes()))
-    assert models[0] == models[1]
+    assert models[0] == models[1] == models[2]
 
 
 
@@ -634,3 +643,29 @@ def test_stream_partial_final_word(adapter, max_bin, tmp_path):
         model.save_model(str(tmp_path / f"{tag}.json"), quiet=True)
     assert (tmp_path / "cpu.json").read_bytes() == (tmp_path / "gpu.json").read_bytes()
     np.testing.assert_array_equal(cpu.predict(x), gpu.predict(x, device=adapter))
+
+
+def test_dense_byte_blocks_resample_and_handle_missing(adapter, tmp_path):
+    """Exercise multiple features per score group, including a tied cut."""
+    rng = np.random.default_rng(191)
+    x = rng.standard_normal((2052, 640), dtype=np.float32)
+    # Two identical columns more than 512 positions apart compete across
+    # score groups when sampled. A single column can change the dense proof.
+    x[:, -1] = x[:, 0]
+    x[:, 2] = np.rint(x[:, 2])
+    x[::7, 1] = np.nan
+    y = ((x[:, 0] > 0) ^ np.isnan(x[:, 1])).astype(np.float32)
+    params = dict(objective="binary:logistic", gpu_math="exact", max_depth=4,
+                  max_bin=255, cols_per_block=640, seed=191, subsample=0.7,
+                  colsample_bytree=0.85, nthread=2)
+    for missing in (True, False):
+        if not missing:
+            x[::7, 1] = -1
+        outputs = []
+        for device in ("cpu", adapter):
+            model = fb.train(dict(params, device=device), x, label=y,
+                             num_boost_round=6, quiet=True)
+            path = tmp_path / f"tree-{len(outputs)}.json"
+            model.save_model(str(path), quiet=True)
+            outputs.append(path.read_bytes())
+        assert outputs[0] == outputs[1], (adapter, missing)

@@ -27,6 +27,7 @@ use serde::{Deserialize, Serialize};
 use crate::bins::{BinCode, BinData, BinSlice, BinWidth};
 use crate::columns::{quantize_value, BinCuts, ColumnBlock};
 use crate::source::arrow_source::ArrowSource;
+use crate::source::input::projection_plan;
 use crate::source::Targets;
 use crate::train::{BlockSource, BlockSourceExt};
 use crate::types::FeatId;
@@ -235,7 +236,7 @@ impl Iterator for ProjectedReader {
         let batch = self.inner.next()?;
         Some(match &self.order {
             None => batch,
-            Some(order) => batch.map(|b| crate::source::input::reorder(&b, order)),
+            Some(order) => batch.and_then(|b| b.project(order)),
         })
     }
 }
@@ -247,17 +248,16 @@ fn build_projected_reader<T: ChunkReader + 'static>(
     batch_size: usize,
     row_group: Option<usize>,
 ) -> anyhow::Result<ProjectedReader> {
-    let (mask_cols, order) = crate::source::input::projection_and_order(columns);
-    let identity = order.iter().enumerate().all(|(i, &o)| i == o) && order.len() == mask_cols.len();
+    let (mask_cols, order) = projection_plan(columns);
     let builder = ParquetRecordBatchReaderBuilder::new_with_metadata(input, metadata);
-    let mask = ProjectionMask::roots(builder.parquet_schema(), mask_cols);
+    let mask = ProjectionMask::roots(builder.parquet_schema(), mask_cols.iter().copied());
     let mut builder = builder.with_projection(mask).with_batch_size(batch_size);
     if let Some(row_group) = row_group {
         builder = builder.with_row_groups(vec![row_group]);
     }
     Ok(ProjectedReader {
         inner: builder.build()?,
-        order: (!identity).then_some(order),
+        order,
     })
 }
 
@@ -390,7 +390,7 @@ fn decode_coalesced_group(
     batch_size: usize,
     row_group: usize,
 ) -> anyhow::Result<Vec<RecordBatch>> {
-    let (physical, order) = crate::source::input::projection_and_order(columns);
+    let (physical, order) = projection_plan(columns);
     let mut arrays: Vec<Vec<arrow::array::ArrayRef>> = Vec::new();
     let mut rows = Vec::new();
     let mut fields: Vec<arrow::datatypes::FieldRef> = Vec::new();
@@ -428,20 +428,26 @@ fn decode_coalesced_group(
         rows.iter().sum::<usize>() == metadata.metadata().row_group(row_group).num_rows() as usize,
         "Parquet column decoder row count differs from row-group metadata"
     );
+    // Assemble the requested schema once for the entire row group.
+    // Empty groups have no decoded fields to permute.
+    if arrays.is_empty() {
+        return Ok(Vec::new());
+    }
+    if let Some(order) = &order {
+        fields = order.iter().map(|&i| fields[i].clone()).collect();
+    }
     let schema = std::sync::Arc::new(arrow::datatypes::Schema::new_with_metadata(
         fields,
         metadata.schema().metadata().clone(),
     ));
-    let identity = order.iter().enumerate().all(|(i, &o)| i == o) && order.len() == physical.len();
     arrays
         .into_iter()
-        .map(|arrays| {
-            let batch = RecordBatch::try_new(schema.clone(), arrays)?;
-            Ok(if identity {
-                batch
-            } else {
-                crate::source::input::reorder(&batch, &order)
-            })
+        .map(|columns| {
+            let columns = match &order {
+                Some(order) => order.iter().map(|&i| columns[i].clone()).collect(),
+                None => columns,
+            };
+            Ok(RecordBatch::try_new(schema.clone(), columns)?)
         })
         .collect()
 }
@@ -747,9 +753,7 @@ fn cuts_only_observed<'a>(
     // 返回,所以要投影后重排,保证权重是最后一列。
     let mut cols = feat_cols;
     cols.push(column_index(&path, weight)?);
-    let (mask, order) = crate::source::input::projection_and_order(&cols);
-    let batches = parallel_row_groups(path, mask, BATCH_SIZE, reader_threads)?
-        .map(move |b| b.map(|b| crate::source::input::reorder(&b, &order)));
+    let batches = parallel_row_groups(path, cols, BATCH_SIZE, reader_threads)?;
     crate::source::arrow_source::build_cuts_and_count_typed(
         batches,
         max_bins as usize,
@@ -960,15 +964,7 @@ fn dataset_reader(
     Box::new(crate::source::parallel_reader::ordered_parallel_batches(
         n_files,
         nthread,
-        move |index| {
-            let path = paths[index].clone();
-            let cols = projections[index].clone();
-            let (mask, order) = crate::source::input::projection_and_order(&cols);
-            let iter = batch_reader(&path, &mask, batch_size)?;
-            Ok(Box::new(iter.map(move |batch| {
-                batch.map(|batch| crate::source::input::reorder(&batch, &order))
-            })))
-        },
+        move |index| batch_reader(&paths[index], &projections[index], batch_size),
     ))
 }
 
@@ -1110,7 +1106,7 @@ pub(crate) fn open_many_with_cache_observed<'a>(
         cols_per_block,
         options,
         nthread,
-        &initial,
+        CacheInputs::Many(&initial),
     )?;
     Ok((source, labels, weights, feature_names))
 }
@@ -1236,18 +1232,9 @@ fn chained_reader(
     paths
         .into_iter()
         .zip(projections)
-        .flat_map(move |(p, cols)| {
-            // ⚠️ **投影只选列,不排序** —— Arrow 按文件物理顺序返回。
-            // 所以按名字绑定必须投影后再重排,否则列序不同的文件会
-            // **静默**把每个特征读成别人的值。预测路径上已经栽过一次。
-            let (mask, order) = crate::source::input::projection_and_order(&cols);
-            match batch_reader(&p, &mask, batch_size) {
-                Ok(it) => {
-                    Box::new(it.map(move |b| b.map(|b| crate::source::input::reorder(&b, &order))))
-                        as Box<dyn Iterator<Item = anyhow::Result<RecordBatch>>>
-                }
-                Err(e) => Box::new(std::iter::once(Err(e))),
-            }
+        .flat_map(move |(p, cols)| match batch_reader(&p, &cols, batch_size) {
+            Ok(it) => it,
+            Err(e) => Box::new(std::iter::once(Err(e))),
         })
 }
 
@@ -1317,6 +1304,63 @@ struct SourceFileIdentity {
     path: String,
     len: u64,
     mtime_ns: u64,
+}
+
+// Keep the input alive through all passes. Independent readers need their own
+// cursors, so File::try_clone (which shares a cursor) is not suitable here.
+struct SingleInput {
+    file: File,
+    initial: std::fs::Metadata,
+}
+
+impl SingleInput {
+    fn capture(path: &Path) -> anyhow::Result<Self> {
+        let mut options = File::options();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            // FILE_SHARE_READ keeps the input readable by the other readers
+            // while preventing replacement and writes during this operation.
+            use std::os::windows::fs::OpenOptionsExt;
+            options.share_mode(1);
+        }
+        let file = options
+            .open(path)
+            .map_err(|e| anyhow::anyhow!("cannot open {}: {e}", path.display()))?;
+        let initial = file.metadata()?;
+        Ok(Self { file, initial })
+    }
+
+    fn verify(&self, path: &Path) -> anyhow::Result<()> {
+        check_revision(&self.initial, &self.file.metadata()?)?;
+        check_revision(&self.initial, &std::fs::metadata(path)?)
+    }
+}
+
+fn check_revision(a: &std::fs::Metadata, b: &std::fs::Metadata) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    let same_file = {
+        use std::os::unix::fs::MetadataExt;
+        (a.dev(), a.ino(), a.ctime(), a.ctime_nsec())
+            == (b.dev(), b.ino(), b.ctime(), b.ctime_nsec())
+    };
+    #[cfg(windows)]
+    let same_file = {
+        use std::os::windows::fs::MetadataExt;
+        a.creation_time() == b.creation_time()
+    };
+    #[cfg(not(any(unix, windows)))]
+    let same_file = true;
+    crate::ensure_input!(
+        same_file && a.len() == b.len() && a.modified()? == b.modified()?,
+        "the Parquet input changed while reading it. Retry with a stable input file"
+    );
+    Ok(())
+}
+
+enum CacheInputs<'a> {
+    Single(&'a SingleInput),
+    Many(&'a [SourceFileIdentity]),
 }
 
 /// Cache format of all-8-bit caches.
@@ -1431,8 +1475,37 @@ pub struct ParquetBlockSource {
     missing: f32,
 }
 
+// A training block is a cache and transfer unit. Divide its columns among
+// spare ingest workers only when there is at least a batch of rows per task.
+pub(crate) fn quantize_chunk_width(
+    rows: usize,
+    columns: usize,
+    active_blocks: usize,
+    workers: usize,
+) -> usize {
+    let tasks = (workers / active_blocks.max(1))
+        .min(rows / BATCH_SIZE)
+        .max(1);
+    columns.div_ceil(tasks).max(1)
+}
+
+// Hold each block until its synchronous write finishes, then release it
+// before quantizing the next one. Only hashes are retained across iterations.
+fn write_blocks_in_order<B>(
+    count: usize,
+    mut quantize: impl FnMut(usize) -> anyhow::Result<B>,
+    mut write: impl FnMut(usize, &B) -> anyhow::Result<String>,
+) -> anyhow::Result<Vec<String>> {
+    let mut hashes = Vec::with_capacity(count);
+    for i in 0..count {
+        let block = quantize(i)?;
+        hashes.push(write(i, &block)?);
+    }
+    Ok(hashes)
+}
+
 impl ParquetBlockSource {
-    fn quantize_block(&self, i: usize) -> anyhow::Result<ColumnBlock> {
+    fn quantize_block(&self, i: usize, active_blocks: usize) -> anyhow::Result<ColumnBlock> {
         self.parquet_loads.fetch_add(1, Ordering::Relaxed);
         let feat_ids = self
             .groups
@@ -1457,7 +1530,7 @@ impl ParquetBlockSource {
                 if let Some(file_cols) = &self.multi_file_cols {
                     self.read_many_into(file_cols, &feat_ids, self.n_rows, &mut data)?;
                 } else {
-                    self.read_into(&cols, &feat_ids, self.n_rows, &mut data)?;
+                    self.read_into(&cols, &feat_ids, self.n_rows, &mut data, active_blocks)?;
                 }
                 BinData::U8(data)
             }
@@ -1466,7 +1539,7 @@ impl ParquetBlockSource {
                 if let Some(file_cols) = &self.multi_file_cols {
                     self.read_many_into(file_cols, &feat_ids, self.n_rows, &mut data)?;
                 } else {
-                    self.read_into(&cols, &feat_ids, self.n_rows, &mut data)?;
+                    self.read_into(&cols, &feat_ids, self.n_rows, &mut data, active_blocks)?;
                 }
                 BinData::U16(data)
             }
@@ -1590,6 +1663,7 @@ impl ParquetBlockSource {
         mut observe: impl FnMut(&'static str, usize, usize),
     ) -> anyhow::Result<(Self, Vec<f32>)> {
         let path = path.as_ref().to_path_buf();
+        let input = SingleInput::capture(&path)?;
         let targets = targets.into();
         let label = targets.label;
         let (feat_cols, label_col) = {
@@ -1599,7 +1673,7 @@ impl ParquetBlockSource {
         };
         if let Some(cache_path) = options.path.as_ref() {
             if cache_path.join("manifest.json").exists() {
-                return Self::reuse_cache(
+                let cached = Self::reuse_cache(
                     path,
                     feat_cols,
                     label_col,
@@ -1607,7 +1681,9 @@ impl ParquetBlockSource {
                     max_bins,
                     cols_per_block,
                     cache_path,
-                );
+                )?;
+                input.verify(&cached.0.path)?;
+                return Ok(cached);
             }
             crate::ensure_input!(
                 !cache_path.exists() || std::fs::read_dir(cache_path)?.next().is_none(),
@@ -1621,6 +1697,7 @@ impl ParquetBlockSource {
         };
         Self::with_cuts_inner(
             path,
+            &input,
             feat_cols,
             label_col,
             cuts,
@@ -1692,6 +1769,7 @@ impl ParquetBlockSource {
         nthread: usize,
     ) -> anyhow::Result<(Self, Vec<f32>)> {
         let path = path.as_ref().to_path_buf();
+        let input = SingleInput::capture(&path)?;
         let targets = targets.into();
         let (feat_cols, _) = feature_columns(&path, targets)?;
         let label_col = column_index(&path, targets.label)?;
@@ -1720,11 +1798,13 @@ impl ParquetBlockSource {
                      a validation set must use the training cuts but must **not share cache_path** with the training set: \
                      their quantized data differ and would overwrite each other"
                 );
+                input.verify(&src.path)?;
                 return Ok((src, labels));
             }
         }
         Self::with_cuts_inner(
             path,
+            &input,
             feat_cols,
             label_col,
             cuts,
@@ -1741,6 +1821,7 @@ impl ParquetBlockSource {
     #[allow(clippy::too_many_arguments)]
     fn with_cuts_inner(
         path: PathBuf,
+        input: &SingleInput,
         feat_cols: Vec<usize>,
         label_col: usize,
         cuts: BinCuts,
@@ -1794,7 +1875,14 @@ impl ParquetBlockSource {
             missing: targets.missing,
         };
         crate::source::openprof::shape(source.n_rows, source.n_features, source.groups.len());
-        source.build_cache(targets, max_bins, cols_per_block, options, nthread, &[])?;
+        source.build_cache(
+            targets,
+            max_bins,
+            cols_per_block,
+            options,
+            nthread,
+            CacheInputs::Single(input),
+        )?;
         Ok((source, labels))
     }
 
@@ -1805,7 +1893,7 @@ impl ParquetBlockSource {
         cols_per_block: usize,
         options: QuantizedCacheOptions,
         nthread: usize,
-        initial: &[SourceFileIdentity],
+        inputs: CacheInputs<'_>,
     ) -> anyhow::Result<()> {
         let budget = options.budget_bytes.unwrap_or_else(default_cache_budget);
         if options.path.is_none() && self.cache_bytes <= budget {
@@ -1817,11 +1905,14 @@ impl ParquetBlockSource {
                 pool.install(|| {
                     (0..self.groups.len())
                         .into_par_iter()
-                        .map(|i| self.quantize_block(i))
+                        .map(|i| self.quantize_block(i, self.groups.len()))
                         .collect::<anyhow::Result<Vec<_>>>()
                 })?
             };
             let _p = crate::source::openprof::start("cache commit");
+            if let CacheInputs::Single(input) = inputs {
+                input.verify(&self.path)?;
+            }
             self.cache = QuantizedCache::Memory(blocks);
             return Ok(());
         }
@@ -1857,38 +1948,39 @@ impl ParquetBlockSource {
         };
         std::fs::create_dir(&write_dir)?;
         let mut staging = CacheStage(Some(write_dir.clone()));
-        let write_block = |i| -> anyhow::Result<String> {
-            let block = self.quantize_block(i)?;
-            let bytes = block.data.as_le_bytes();
-            File::create(write_dir.join(format!("block-{i}.bin")))?.write_all(bytes)?;
-            Ok(block_hash(bytes))
+        let write_blocks = || {
+            write_blocks_in_order(
+                self.groups.len(),
+                |i| self.quantize_block(i, 1),
+                |i, block| {
+                    let bytes = block.data.as_le_bytes();
+                    File::create(write_dir.join(format!("block-{i}.bin")))?.write_all(bytes)?;
+                    Ok(block_hash(bytes))
+                },
+            )
         };
         let block_hashes = {
             let _p = crate::source::openprof::start("quantize+write");
             if self.source_paths.is_some() {
-                // Keep only one multi-file block in memory while writing.
-                (0..self.groups.len())
-                    .map(write_block)
-                    .collect::<anyhow::Result<Vec<_>>>()?
+                write_blocks()?
             } else {
                 let pool = crate::threading::build_pool(nthread).map_err(|e| {
                     anyhow::anyhow!("failed to create the Parquet quantize thread pool: {e}")
                 })?;
-                pool.install(|| {
-                    (0..self.groups.len())
-                        .into_par_iter()
-                        .map(write_block)
-                        .collect::<anyhow::Result<Vec<_>>>()
-                })?
+                pool.install(write_blocks)?
             }
         };
         let _p = crate::source::openprof::start("cache commit");
         let manifest = self.manifest(targets, max_bins, cols_per_block, block_hashes.clone())?;
-        if !initial.is_empty() {
-            crate::ensure_input!(
-                manifest.source_files == initial,
-                "the Parquet files changed while building the quantized cache"
-            );
+        match inputs {
+            CacheInputs::Single(input) => input.verify(&self.path)?,
+            CacheInputs::Many(initial) if !initial.is_empty() => {
+                crate::ensure_input!(
+                    manifest.source_files == initial,
+                    "the Parquet files changed while building the quantized cache"
+                );
+            }
+            CacheInputs::Many(_) => {}
         }
         File::create(write_dir.join("manifest.json"))?
             .write_all(&serde_json::to_vec(&manifest)?)?;
@@ -2718,24 +2810,60 @@ impl ParquetBlockSource {
         Ok(data)
     }
 
-    /// 读若干列并量化,列主序写进 `out`。
-    ///
-    /// `block()` 和 `feature_column()` **共用这一份量化代码**。分成两份
-    /// 写的话,两条路的 bin 迟早会飘 —— 而那会悄悄破坏位精确基线:
-    /// 建直方图用的是块里的 bin,行重分区用的是单列的 bin,两者对不上
-    /// 就等于训练和分区看到了不同的数据。
+    // Single-file cache construction runs inside the existing ingest pool.
+    // Every projection owns whole columns in the final column-major buffer.
     fn read_into<B: BinCode>(
         &self,
         file_cols: &[usize],
         feat_ids: &[FeatId],
         n_rows: usize,
         out: &mut [B],
+        active_blocks: usize,
     ) -> anyhow::Result<()> {
         debug_assert_eq!(out.len(), feat_ids.len() * n_rows);
+        let width = quantize_chunk_width(
+            n_rows,
+            feat_ids.len(),
+            active_blocks,
+            rayon::current_num_threads(),
+        );
+        if width >= feat_ids.len() {
+            let batches = batch_reader(&self.path, file_cols, BATCH_SIZE)?;
+            return self.quantize_batches(batches, feat_ids, n_rows, out);
+        }
+
+        // Share the footer, but give each reader an independent file position.
+        // Preserve the contiguous read window on dense wide projections.
+        let file = File::open(&self.path)?;
+        let metadata = ArrowReaderMetadata::load(&file, ArrowReaderOptions::new())?;
+        if coalesced_projection(&metadata, file_cols) {
+            let batches = batch_reader_with_metadata(file, metadata, file_cols, BATCH_SIZE)?;
+            return self.quantize_batches(batches, feat_ids, n_rows, out);
+        }
+        let revision = file.metadata()?;
+        out.par_chunks_mut(width * n_rows)
+            .zip_eq(file_cols.par_chunks(width))
+            .zip_eq(feat_ids.par_chunks(width))
+            .try_for_each(|((dst, cols), ids)| {
+                let reader = File::open(&self.path)?;
+                check_revision(&revision, &reader.metadata()?)?;
+                let batches =
+                    batch_reader_with_metadata(reader, metadata.clone(), cols, BATCH_SIZE)?;
+                self.quantize_batches(batches, ids, n_rows, dst)
+            })
+    }
+
+    fn quantize_batches<B: BinCode>(
+        &self,
+        batches: crate::source::parallel_reader::BatchIter,
+        feat_ids: &[FeatId],
+        n_rows: usize,
+        out: &mut [B],
+    ) -> anyhow::Result<()> {
         let mut row_base = 0usize;
         let mut recoder =
             crate::source::cat_recode::Recoder::fixed(self.cuts.categories().map(|t| &**t));
-        for batch in batch_reader(&self.path, file_cols, BATCH_SIZE)? {
+        for batch in batches {
             let batch = recoder.recode(batch?, |c| feat_ids.get(c).map(|&f| f as usize))?;
             let n = batch.num_rows();
             anyhow::ensure!(
@@ -2875,6 +3003,36 @@ mod tests {
         }
         w.close().unwrap();
         path
+    }
+
+    #[test]
+    fn parquet_projection_preserves_sparse_order_duplicates_and_empty_rows() {
+        let path = write_fixture("projection_order");
+        for columns in [vec![0, 2], vec![3, 0, 3, 2], vec![1, 1], vec![]] {
+            let file = File::open(&path).unwrap();
+            let metadata = ArrowReaderMetadata::load(&file, ArrowReaderOptions::new()).unwrap();
+            let reader = build_projected_reader(file, metadata, &columns, 2, None).unwrap();
+            assert_eq!(
+                reader.order.is_none(),
+                columns.windows(2).all(|w| w[0] < w[1])
+            );
+            let expected: Vec<_> = batch_reader(&path, &[0, 1, 2, 3], 2)
+                .unwrap()
+                .map(|b| b.unwrap().project(&columns).unwrap())
+                .collect();
+            assert_eq!(reader.collect::<Result<Vec<_>, _>>().unwrap(), expected);
+            assert_eq!(expected.iter().map(RecordBatch::num_rows).sum::<usize>(), 6);
+            for threads in [1, 2] {
+                let batches =
+                    dataset_reader(vec![path.clone(); 2], vec![columns.clone(); 2], 2, threads);
+                let actual = batches.collect::<anyhow::Result<Vec<_>>>().unwrap();
+                assert_eq!(actual.len(), 2 * expected.len());
+                for file in actual.chunks(expected.len()) {
+                    assert_eq!(file, expected.as_slice());
+                }
+            }
+        }
+        std::fs::remove_file(path).unwrap();
     }
 
     /// Parquet 进来的 bin 必须和同样数据走 DenseSource 的**逐位相同**。
@@ -3965,6 +4123,230 @@ mod tests {
         }
     }
 
+    #[test]
+    fn quantize_chunks_share_ingest_workers_and_preserve_small_reads() {
+        for workers in [1, 2, 3, 8, 17, 64] {
+            for blocks in [1, 2, 3, 7, 64] {
+                for columns in [1, 2, 7, 28, 127, 2000] {
+                    let width = quantize_chunk_width(64 * BATCH_SIZE, columns, blocks, workers);
+                    let tasks = columns.div_ceil(width);
+                    assert!(tasks * blocks <= workers || tasks == 1);
+                    assert_eq!(quantize_chunk_width(0, columns, blocks, workers), columns);
+                    assert_eq!(
+                        quantize_chunk_width(BATCH_SIZE, columns, blocks, workers),
+                        columns
+                    );
+                }
+            }
+        }
+        assert_eq!(quantize_chunk_width(9 * BATCH_SIZE, 28, 1, 8), 4);
+        assert_eq!(quantize_chunk_width(9 * BATCH_SIZE, 28, 4, 8), 14);
+        assert_eq!(quantize_chunk_width(2 * BATCH_SIZE, 7, 1, 8), 4);
+    }
+
+    #[test]
+    fn disk_blocks_are_written_and_dropped_in_order_and_stop_on_error() {
+        use std::cell::RefCell;
+
+        #[derive(Debug, PartialEq, Eq)]
+        enum Event {
+            Quantize(usize),
+            Write(usize),
+            Release(usize),
+        }
+        use Event::{Quantize, Release, Write};
+
+        struct Block<'a>(usize, &'a RefCell<Vec<Event>>);
+        impl Drop for Block<'_> {
+            fn drop(&mut self) {
+                self.1.borrow_mut().push(Release(self.0));
+            }
+        }
+
+        let order = [
+            Quantize(0),
+            Write(0),
+            Release(0),
+            Quantize(1),
+            Write(1),
+            Release(1),
+            Quantize(2),
+            Write(2),
+            Release(2),
+        ];
+        for (failure, event_count, error) in [
+            (None, order.len(), None),
+            (Some(Quantize(1)), 4, Some("quantize 1")),
+            (Some(Write(1)), 6, Some("write 1")),
+        ] {
+            let events = RefCell::new(Vec::new());
+            let result = write_blocks_in_order(
+                3,
+                |i| {
+                    let event = Quantize(i);
+                    let fail = failure.as_ref() == Some(&event);
+                    events.borrow_mut().push(event);
+                    anyhow::ensure!(!fail, "quantize {i}");
+                    Ok(Block(i, &events))
+                },
+                |i, block| {
+                    assert_eq!(block.0, i);
+                    let event = Write(i);
+                    let fail = failure.as_ref() == Some(&event);
+                    events.borrow_mut().push(event);
+                    anyhow::ensure!(!fail, "write {i}");
+                    Ok(i.to_string())
+                },
+            );
+            assert_eq!(events.into_inner().as_slice(), &order[..event_count]);
+            match error {
+                Some(message) => assert_eq!(result.unwrap_err().to_string(), message),
+                None => assert_eq!(result.unwrap(), ["0", "1", "2"]),
+            }
+        }
+    }
+
+    #[test]
+    fn late_decode_error_does_not_publish_partial_blocks() {
+        use std::io::{Seek, SeekFrom};
+
+        let path = write_wide_range("corrupt_second_block", 3 * BATCH_SIZE, 6);
+        let cuts = cuts_only(&path, "target", 31).unwrap();
+        let cache = path.with_extension("cache");
+        let options = || QuantizedCacheOptions {
+            budget_bytes: Some(0),
+            path: Some(cache.clone()),
+        };
+        // Damage the last feature, leaving the footer, labels and first
+        // block intact. A retry must have no stale lock or staging data.
+        let meta =
+            ArrowReaderMetadata::load(&File::open(&path).unwrap(), ArrowReaderOptions::new())
+                .unwrap();
+        let page = meta.metadata().row_groups()[0].columns()[5].data_page_offset() as u64;
+        let rewrite = |byte: u8| {
+            let mut file = File::options().write(true).open(&path).unwrap();
+            file.seek(SeekFrom::Start(page)).unwrap();
+            file.write_all(&[byte]).unwrap();
+        };
+        let mut old = [0u8];
+        {
+            let mut file = File::open(&path).unwrap();
+            file.seek(SeekFrom::Start(page)).unwrap();
+            file.read_exact(&mut old).unwrap();
+        }
+        assert_ne!(old[0], 0);
+        rewrite(0);
+        let open = || {
+            ParquetBlockSource::with_cuts_and_cache_and_nthread(
+                &path,
+                "target",
+                cuts.clone(),
+                3,
+                options(),
+                4,
+            )
+        };
+        assert!(open().is_err());
+        assert!(!cache.exists());
+        assert!(!cache.with_extension("cache.lock").exists());
+        rewrite(old[0]);
+        let (source, _) = open().unwrap();
+        assert_eq!(source.parquet_load_count(), 2);
+        drop(source);
+        std::fs::remove_dir_all(cache).unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacing_input_during_open_never_publishes_a_cache() {
+        // Same size and same timestamps defeat a path/length/mtime check.
+        // Replace at the cuts observer, without relying on thread timing.
+        for (tag, budget, persistent) in [
+            ("memory", None, false),
+            ("spill", Some(0), false),
+            ("persistent", Some(0), true),
+        ] {
+            let path = write_wide_range(&format!("swap_{tag}"), 2 * BATCH_SIZE, 5);
+            let other = path.with_extension("replacement");
+            std::fs::copy(&path, &other).unwrap();
+            let mtime = path.metadata().unwrap().modified().unwrap();
+            File::options()
+                .write(true)
+                .open(&other)
+                .unwrap()
+                .set_modified(mtime)
+                .unwrap();
+            let cache = path.with_extension("fbcache");
+            let options = QuantizedCacheOptions {
+                budget_bytes: budget,
+                path: persistent.then(|| cache.clone()),
+            };
+            let result = ParquetBlockSource::open_with_cache_observed(
+                &path,
+                "target",
+                31,
+                5,
+                options,
+                4,
+                |phase, _, _| {
+                    assert_eq!(phase, "cuts");
+                    std::fs::rename(&other, &path).unwrap();
+                },
+            );
+            let err = result.err().expect("replaced file must be rejected");
+            assert!(err.to_string().contains("Parquet input changed"), "{err}");
+            assert!(!cache.exists());
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn input_can_be_read_but_not_replaced_until_readers_finish() {
+        let path = write_fixture("input_guard");
+        let guard = SingleInput::capture(&path).unwrap();
+        let other = path.with_extension("replacement");
+        std::fs::copy(&path, &other).unwrap();
+        assert!(std::fs::rename(&other, &path).is_err());
+        assert!(File::options().write(true).open(&path).is_err());
+        guard.verify(&path).unwrap();
+        drop(guard);
+        std::fs::rename(&other, &path).unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn parallel_parquet_quantization_preserves_blocks_and_bins() {
+        // Force a partial final batch and an uneven final column projection.
+        let path = write_wide_range("quantize_chunks", 3 * BATCH_SIZE + 2, 7);
+        // The training width is a byte budget per row. Seven u16 columns
+        // require twice the width of seven u8 columns in a single block.
+        for (bins, width, blocks) in [(31, 7, 1), (1000, 14, 1), (1000, 7, 2)] {
+            let (serial, labels) =
+                ParquetBlockSource::open_with_nthread(&path, "target", bins, width, 1).unwrap();
+            assert_eq!(serial.n_blocks(), blocks);
+            for budget_bytes in [None, Some(0)] {
+                let (parallel, actual) = ParquetBlockSource::open_with_cache_and_nthread(
+                    &path,
+                    "target",
+                    bins,
+                    width,
+                    QuantizedCacheOptions {
+                        budget_bytes,
+                        path: None,
+                    },
+                    3 * blocks,
+                )
+                .unwrap();
+                assert_eq!(actual, labels);
+                assert_eq!(parallel.parquet_load_count(), blocks);
+                assert_quantized_sources_bitwise_equal(&serial, &parallel, "parallel projections");
+            }
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
     /// cuts、量化缓存和最终模型都不能随 cuts sketch 的线程数变化。
     #[test]
     fn parquet_cut_threads_are_byte_identical_end_to_end() {
@@ -4172,6 +4554,57 @@ mod tests {
         );
         std::fs::remove_dir_all(cache).ok();
         std::fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn persistent_u16_cache_reuses_multiple_blocks_and_matches_ram_columns() {
+        let path = write_wide_range("persistent_u16_blocks", 3 * BATCH_SIZE + 2, 7);
+        let cache = path.with_extension("fbcache");
+        let cuts = BinCuts::new(
+            (0..7).flat_map(|_| (-150..150).map(|v| v as f32)).collect(),
+            (0..=7).map(|f| f * 300).collect(),
+        );
+        let open = |path_option| {
+            ParquetBlockSource::with_cuts_and_cache_and_nthread(
+                &path,
+                "target",
+                cuts.clone(),
+                6,
+                QuantizedCacheOptions {
+                    budget_bytes: Some(usize::MAX),
+                    path: path_option,
+                },
+                3,
+            )
+            .unwrap()
+        };
+        let (ram, labels) = open(None);
+        assert_eq!(ram.cache_kind(), "memory");
+        assert_eq!(ram.n_blocks(), 3);
+
+        let (disk, disk_labels) = open(Some(cache.clone()));
+        assert_eq!(disk.cache_kind(), "disk");
+        assert_eq!(disk_labels, labels);
+        assert_eq!(disk.parquet_load_count(), ram.n_blocks());
+        drop(disk);
+
+        let (reused, reused_labels) = open(Some(cache.clone()));
+        assert_eq!(reused.cache_kind(), "disk");
+        assert_eq!(reused_labels, labels);
+        assert_eq!(reused.groups, ram.groups);
+        for f in 0..ram.n_features() as FeatId {
+            let expected = ram.feature_column(f).unwrap();
+            assert!(matches!(
+                &expected,
+                BinData::U16(codes) if codes.iter().any(|&code| code > 255 && code < u16::MAX)
+            ));
+            assert_eq!(reused.feature_column(f).unwrap(), expected, "feature {f}");
+        }
+        assert_eq!(reused.parquet_load_count(), 0);
+
+        drop(reused);
+        std::fs::remove_dir_all(cache).unwrap();
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

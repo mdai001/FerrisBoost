@@ -14,6 +14,7 @@
 
 use anyhow::{Context, Result};
 use arrow::record_batch::RecordBatch;
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -207,35 +208,92 @@ fn glob_match(pattern: &str, name: &str) -> bool {
 /// 少了第二步,列序不同的文件会**静默**算出错误的预测 —— 不报错,只是
 /// 每个特征都读到了别人的值。这正是测试里"重排列后结果不一致"抓到的东西。
 pub fn projection_and_order(proj: &[usize]) -> (Vec<usize>, Vec<usize>) {
-    let mut mask: Vec<usize> = proj.to_vec();
+    let (mask, order) = projection_plan(proj);
+    let order = order.unwrap_or_else(|| (0..proj.len()).collect());
+    (mask.into_owned(), order)
+}
+
+/// Parquet returns distinct roots in physical order. A strictly increasing
+/// request (including a sparse subset) already has exactly that order.
+pub(super) fn projection_plan(proj: &[usize]) -> (Cow<'_, [usize]>, Option<Vec<usize>>) {
+    if proj.windows(2).all(|pair| pair[0] < pair[1]) {
+        return (Cow::Borrowed(proj), None);
+    }
+    let mut mask = proj.to_vec();
     mask.sort_unstable();
     mask.dedup();
-    // order[i] = 模型第 i 个特征在投影结果里的位置。
     let order = proj
         .iter()
-        .map(|c| {
-            mask.iter()
-                .position(|m| m == c)
-                .expect("mask is built from proj")
-        })
+        .map(|c| mask.binary_search(c).expect("mask is built from proj"))
         .collect();
-    (mask, order)
+    (Cow::Owned(mask), Some(order))
 }
 
 /// 按 `order` 把投影后的列重排成模型的规范顺序。
 pub fn reorder(batch: &RecordBatch, order: &[usize]) -> RecordBatch {
-    let cols: Vec<_> = order.iter().map(|&i| batch.column(i).clone()).collect();
-    let fields: Vec<_> = order
-        .iter()
-        .map(|&i| batch.schema().field(i).clone())
-        .collect();
-    let schema = std::sync::Arc::new(arrow::datatypes::Schema::new(fields));
-    RecordBatch::try_new(schema, cols)
-        .expect("reordering only permutes columns; lengths and types are unchanged")
+    if order.iter().copied().eq(0..batch.num_columns()) {
+        return batch.clone();
+    }
+    batch
+        .project(order)
+        .expect("valid projected column indices")
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn projection_plan_borrows_only_strictly_increasing_columns() {
+        for cols in [&[][..], &[7][..], &[1, 4, 9][..]] {
+            let (mask, order) = projection_plan(cols);
+            assert!(matches!(mask, Cow::Borrowed(_)));
+            assert_eq!(mask.as_ref(), cols);
+            assert!(order.is_none());
+            assert_eq!(
+                projection_and_order(cols),
+                (cols.to_vec(), (0..cols.len()).collect())
+            );
+        }
+        assert_eq!(
+            projection_and_order(&[2, 2, 7]),
+            (vec![2, 7], vec![0, 0, 1])
+        );
+        assert_eq!(
+            projection_and_order(&[9, 1, 4, 9]),
+            (vec![1, 4, 9], vec![2, 0, 1, 2])
+        );
+    }
+
+    #[test]
+    fn reorder_preserves_schema_metadata_and_empty_row_count() {
+        use arrow::array::Int32Array;
+        use arrow::datatypes::{DataType, Field, Schema};
+        use std::sync::Arc;
+
+        let field = Field::new("a", DataType::Int32, false).with_metadata([("unit", "ms")]);
+        let schema = Arc::new(Schema::new_with_metadata(
+            vec![field, Field::new("b", DataType::Int32, false)],
+            [("source", "fixture")],
+        ));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(Int32Array::from(vec![3, 4])),
+            ],
+        )
+        .unwrap();
+        assert!(Arc::ptr_eq(reorder(&batch, &[0, 1]).schema_ref(), &schema));
+        let projected = reorder(&batch, &[1, 0, 0]);
+        assert_eq!(projected.schema_ref().metadata(), schema.metadata());
+        assert_eq!(projected.schema_ref().field(2), schema.field(0));
+        assert!(Arc::ptr_eq(projected.column(0), batch.column(1)));
+        assert!(Arc::ptr_eq(projected.column(1), projected.column(2)));
+        let empty = reorder(&batch, &[]);
+        assert_eq!((empty.num_columns(), empty.num_rows()), (0, 2));
+        assert_eq!(empty.schema_ref().metadata(), schema.metadata());
+    }
 
     #[test]
     fn glob_matches_the_usual_shapes() {

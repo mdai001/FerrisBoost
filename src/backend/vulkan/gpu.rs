@@ -1,5 +1,7 @@
 //! Vulkan device, memory, pipeline, and command ownership shared by train and predict.
-use anyhow::{bail, ensure, Context, Result};
+#[cfg(test)]
+use anyhow::bail;
+use anyhow::{ensure, Context, Result};
 use ash::{vk, Entry};
 use std::{
     ffi::{CStr, CString},
@@ -30,14 +32,33 @@ struct TimestampOp {
     entry: String,
 }
 
-#[derive(Clone, Debug)]
+// Keep the selected physical device tied to its instance. A second
+// enumeration can see a different set or order of adapters.
+#[derive(Clone)]
 pub(crate) struct Info {
+    owner: Arc<InstanceOwner>,
+    physical: vk::PhysicalDevice,
     pub(crate) index: usize,
     pub(crate) name: String,
     pub(crate) vendor_id: u32,
     pub(crate) kind: u32,
     pub(crate) budget: usize,
     pub(crate) max_range: usize,
+}
+
+#[cfg(feature = "python")]
+impl Info {
+    pub(crate) fn device_ids(&self) -> ([u8; 16], [u8; 16]) {
+        let mut id = vk::PhysicalDeviceIDProperties::default();
+        let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut id);
+        // Enumeration checked Vulkan 1.1 and the owner keeps this handle alive.
+        unsafe {
+            self.owner
+                .instance
+                .get_physical_device_properties2(self.physical, &mut props)
+        };
+        (id.device_uuid, id.driver_uuid)
+    }
 }
 
 struct InstanceOwner {
@@ -182,7 +203,7 @@ pub(crate) fn discover() -> Result<Vec<(usize, String, [u8; 16])>> {
 }
 
 pub(crate) fn enumerate() -> Result<Vec<Info>> {
-    let owner = make_instance()?;
+    let owner = Arc::new(make_instance()?);
     let physicals = unsafe { owner.instance.enumerate_physical_devices() }
         .context("enumerate Vulkan devices")?;
     let mut out = Vec::new();
@@ -194,6 +215,8 @@ pub(crate) fn enumerate() -> Result<Vec<Info>> {
             continue;
         };
         out.push(Info {
+            owner: owner.clone(),
+            physical,
             index,
             name: unsafe { CStr::from_ptr(p.device_name.as_ptr()) }
                 .to_string_lossy()
@@ -271,7 +294,7 @@ struct QueueState {
 }
 
 struct GpuInner {
-    _owner: InstanceOwner,
+    _owner: Arc<InstanceOwner>,
     device: ash::Device,
     queue: vk::Queue,
     secondary_queues: Vec<vk::Queue>,
@@ -283,12 +306,15 @@ struct GpuInner {
     storage_bindings: u32,
     access: Mutex<QueueState>,
     timestamps: Option<TimestampSupport>,
+    idle_at_close: bool,
 }
 
 impl Drop for GpuInner {
     fn drop(&mut self) {
         unsafe {
-            let _ = self.device.device_wait_idle();
+            if !self.idle_at_close {
+                let _ = self.device.device_wait_idle();
+            }
             if let Some(fence) = self
                 .access
                 .get_mut()
@@ -307,7 +333,12 @@ impl Drop for GpuInner {
     }
 }
 
+type ProgramMap = std::collections::HashMap<([u8; 32], String, usize), Program>;
+
 pub(crate) struct Gpu {
+    // Owned by the scoped training device only. ProgramInner holds GpuInner,
+    // never the outer Gpu or any descriptor sets and training buffers.
+    programs: Option<Mutex<ProgramMap>>,
     pub(crate) info: Info,
     pub(crate) fp64: bool,
     pub(super) int64: bool,
@@ -326,29 +357,36 @@ pub(crate) struct Gpu {
 }
 
 impl Gpu {
+    #[cfg(test)]
     pub(crate) fn new(index: usize, budget: Option<usize>) -> Result<Arc<Self>> {
-        Self::open(index, budget, None, false)
+        let info = enumerate()?
+            .into_iter()
+            .find(|d| d.index == index)
+            .context("Vulkan device index is out of range")?;
+        Self::open(info, budget, None, false)
     }
-    pub(super) fn training(
-        index: usize,
+
+    pub(super) fn prediction(info: Info) -> Result<Arc<Self>> {
+        Self::open(info, None, None, false)
+    }
+
+    pub(crate) fn training(
+        info: Info,
         budget: Option<usize>,
         capacity: usize,
         auto_blocks: bool,
     ) -> Result<Arc<Self>> {
-        Self::open(index, budget, Some(capacity), auto_blocks)
+        Self::open(info, budget, Some(capacity), auto_blocks)
     }
     fn open(
-        index: usize,
+        info: Info,
         budget: Option<usize>,
         capacity: Option<usize>,
         auto_blocks: bool,
     ) -> Result<Arc<Self>> {
-        let owner = make_instance()?;
-        let physicals = unsafe { owner.instance.enumerate_physical_devices() }
-            .context("enumerate Vulkan devices")?;
-        let physical = *physicals
-            .get(index)
-            .context("Vulkan device index is out of range")?;
+        let owner = info.owner.clone();
+        let index = info.index;
+        let physical = info.physical;
         let props = supported_properties(&owner.instance, physical)
             .with_context(|| format!("Vulkan device {index} requires Vulkan 1.1 or newer"))?;
         let families = unsafe {
@@ -518,7 +556,7 @@ impl Gpu {
         } else {
             None
         };
-        let plan = planning_budget(&owner.instance, physical, &props);
+        let plan = info.budget;
         // planning_budget already handles absent budget information. A
         // reported exhausted heap must not turn into a new size-based cap.
         let limit = budget.unwrap_or(plan);
@@ -526,16 +564,6 @@ impl Gpu {
             limit > 0,
             "Vulkan device has no usable device-local memory budget"
         );
-        let info = Info {
-            index,
-            name: unsafe { CStr::from_ptr(props.device_name.as_ptr()) }
-                .to_string_lossy()
-                .into_owned(),
-            vendor_id: props.vendor_id,
-            kind: props.device_type.as_raw() as u32,
-            max_range,
-            budget: plan,
-        };
         let queue_priorities = [1.0f32; 8];
         let queue_ci = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(family)
@@ -560,7 +588,7 @@ impl Gpu {
         }
         let device = match unsafe { owner.instance.create_device(physical, &dci, None) } {
             Ok(device) => device,
-            Err(error) if actual_queues > 1 => {
+            Err(error) if actual_queues > 1 && error != vk::Result::ERROR_DEVICE_LOST => {
                 actual_queues = 1;
                 let single_queue_ci = [vk::DeviceQueueCreateInfo::default()
                     .queue_family_index(family)
@@ -609,6 +637,10 @@ impl Gpu {
                             device.destroy_semaphore(done, None);
                         }
                     }
+                    if error == vk::Result::ERROR_DEVICE_LOST {
+                        unsafe { device.destroy_device(None) };
+                        return Err(error).context("create Vulkan queue semaphores");
+                    }
                     secondary_queues.clear();
                     actual_queues = 1;
                     if super::enabled("FB_VULKAN_PROFILE", false) {
@@ -639,6 +671,7 @@ impl Gpu {
             storage_bindings: storage_binding_limit(&props.limits),
             access: Mutex::new(QueueState::default()),
             timestamps,
+            idle_at_close: false,
         });
         if super::enabled("FB_VULKAN_PROFILE", false) {
             eprintln!(
@@ -656,6 +689,7 @@ impl Gpu {
             eprintln!("warning: vulkan:{index} using exact split 32-bit histogram atomics (native buffer atomics unavailable)");
         }
         Ok(Arc::new(Self {
+            programs: None,
             info,
             fp64,
             int64: supported.shader_int64 == vk::TRUE,
@@ -673,6 +707,48 @@ impl Gpu {
             inner,
         }))
     }
+    #[cfg(feature = "python")]
+    pub(crate) fn prepare_session(&mut self) -> Result<()> {
+        let budget = &self.inner.budget;
+        ensure!(
+            budget.allocations.load(Ordering::Acquire) == 0
+                && budget.live.load(Ordering::Acquire) == 0,
+            "Vulkan training allocations still active"
+        );
+        let state = self
+            .inner
+            .access
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Vulkan queue poisoned"))?;
+        ensure!(!state.failed, "Vulkan queue submission previously failed");
+        self.programs.get_or_insert_with(Mutex::default);
+        budget.peak.store(0, Ordering::Relaxed);
+        Ok(())
+    }
+    #[cfg(feature = "python")]
+    pub(crate) fn close_session(mut self: Arc<Self>) -> Result<()> {
+        let gpu = Arc::get_mut(&mut self).context("Vulkan training device still borrowed")?;
+        gpu.programs = None;
+        let inner = Arc::get_mut(&mut gpu.inner).context("Vulkan device resources still active")?;
+        // Exclusive ownership prevents any submissions between this wait and Drop.
+        unsafe { inner.device.device_wait_idle() }.context("close Vulkan training session")?;
+        inner.idle_at_close = true;
+        Ok(())
+    }
+
+    // Optional pipelines may select another exact implementation. A lost
+    // device must stay unusable even if that caller discards the error.
+    fn resource<T>(&self, result: Result<T>) -> Result<T> {
+        if let Err(err) = &result {
+            if err.downcast_ref::<vk::Result>() == Some(&vk::Result::ERROR_DEVICE_LOST) {
+                if let Ok(mut state) = self.inner.access.lock() {
+                    state.failed = true;
+                }
+            }
+        }
+        result
+    }
+
     pub(crate) fn peak(&self) -> usize {
         self.inner.budget.peak.load(Ordering::Relaxed)
     }
@@ -701,7 +777,13 @@ impl Gpu {
             size.max(4) <= self.max_range,
             "Vulkan buffer exceeds maxStorageBufferRange"
         );
-        Buffer::create(self.inner.clone(), size, device_only, prefer_cached, false)
+        self.resource(Buffer::create(
+            self.inner.clone(),
+            size,
+            device_only,
+            prefer_cached,
+            false,
+        ))
     }
 
     pub(super) fn mapped_bins(&self, bytes: usize) -> Result<Buffer> {
@@ -709,10 +791,29 @@ impl Gpu {
             bytes.max(4) <= self.max_range,
             "Vulkan column buffer too large"
         );
-        Buffer::create(self.inner.clone(), bytes, false, false, self.mapped_columns)
+        self.resource(Buffer::create(
+            self.inner.clone(),
+            bytes,
+            false,
+            false,
+            self.mapped_columns,
+        ))
     }
     pub(crate) fn program(&self, spv: &[u8], entry: &str, bindings: usize) -> Result<Program> {
-        Program::create(self.inner.clone(), spv, entry, bindings)
+        let Some(cache) = &self.programs else {
+            return self.resource(Program::create(self.inner.clone(), spv, entry, bindings));
+        };
+        // Only the embedded training shaders can reach this cache.
+        let key = (*blake3::hash(spv).as_bytes(), entry.to_owned(), bindings);
+        let mut cache = cache
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Vulkan pipeline cache poisoned"))?;
+        if let Some(program) = cache.get(&key) {
+            return Ok(program.clone());
+        }
+        let program = self.resource(Program::create(self.inner.clone(), spv, entry, bindings))?;
+        cache.insert(key, program.clone());
+        Ok(program)
     }
 
     // Every variant writes the same two signed 64-bit sums per bin.
@@ -739,6 +840,11 @@ impl Gpu {
                     }
                     return Ok(program);
                 }
+                Err(err)
+                    if err.downcast_ref::<vk::Result>() == Some(&vk::Result::ERROR_DEVICE_LOST) =>
+                {
+                    return Err(err)
+                }
                 Err(err) => eprintln!(
                     "warning: vulkan:{} {entry} {mode} unavailable, trying exact fallback: {err}",
                     self.info.index
@@ -753,7 +859,7 @@ impl Gpu {
     }
 
     pub(crate) fn command(&self) -> Result<Command> {
-        Command::create(self.inner.clone())
+        self.resource(Command::create(self.inner.clone()))
     }
     pub(crate) fn submit(&self, cmds: &[&Command]) -> Result<()> {
         submit_inner(&self.inner, cmds)
@@ -791,6 +897,42 @@ struct AllocationBudget {
     peak: AtomicUsize,
 }
 
+#[derive(Debug, thiserror::Error)]
+enum AllocationLimit {
+    #[error("Vulkan maxMemoryAllocationCount reached ({0})")]
+    Slots(usize),
+    #[error("Vulkan memory budget exceeded: {0} + {1} > {2} bytes")]
+    Bytes(usize, usize, usize),
+    #[error("no compatible Vulkan memory type")]
+    MemoryType,
+}
+
+// Only optional allocations can fall back. Propagate device loss, invalid
+// requests and unknown errors even when a cheaper path exists.
+pub(super) fn optional_allocation<T>(result: Result<T>) -> Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(e) if allocation_unavailable(&e) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn allocation_unavailable(error: &anyhow::Error) -> bool {
+    use vk::Result as Vk;
+    error.is::<AllocationLimit>()
+        || matches!(
+            error.downcast_ref::<Vk>().copied(),
+            Some(
+                Vk::ERROR_OUT_OF_DEVICE_MEMORY
+                    | Vk::ERROR_OUT_OF_HOST_MEMORY
+                    | Vk::ERROR_TOO_MANY_OBJECTS
+                    | Vk::ERROR_OUT_OF_POOL_MEMORY
+                    | Vk::ERROR_FRAGMENTED_POOL
+                    | Vk::ERROR_MEMORY_MAP_FAILED
+            )
+        )
+}
+
 impl AllocationBudget {
     fn new(limit: usize, max_allocations: usize) -> Self {
         Self {
@@ -808,12 +950,7 @@ impl AllocationBudget {
             .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |n| {
                 (n < self.max_allocations).then(|| n + 1)
             })
-            .map_err(|_| {
-                anyhow::anyhow!(
-                    "Vulkan maxMemoryAllocationCount reached ({})",
-                    self.max_allocations
-                )
-            })?;
+            .map_err(|_| AllocationLimit::Slots(self.max_allocations))?;
         // Hold the slot through allocation, binding and mapping. Until byte
         // reservation succeeds, an early return releases just the slot.
         let mut allocation = Allocation {
@@ -825,12 +962,7 @@ impl AllocationBudget {
             .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |live| {
                 live.checked_add(bytes).filter(|&next| next <= self.limit)
             })
-            .map_err(|live| {
-                anyhow::anyhow!(
-                    "Vulkan memory budget exceeded: {live} + {bytes} > {} bytes",
-                    self.limit
-                )
-            })?;
+            .map_err(|live| AllocationLimit::Bytes(live, bytes, self.limit))?;
         allocation.bytes = bytes;
         self.peak.fetch_max(old + bytes, Ordering::Relaxed);
         Ok(allocation)
@@ -864,7 +996,8 @@ struct BufferInner {
     mapped: *mut u8,
     coherent: bool,
 }
-// The mapping never escapes. All host reads, writes and queue submits take the same device mutex.
+// The mapping never escapes. Shared access and queue submissions take the
+// device mutex. An exclusively owned staging allocation has no other users.
 unsafe impl Send for BufferInner {}
 unsafe impl Sync for BufferInner {}
 impl Drop for BufferInner {
@@ -963,7 +1096,7 @@ impl Buffer {
         }
         if candidates.is_empty() {
             unsafe { gpu.device.destroy_buffer(raw, None) };
-            bail!("no compatible Vulkan memory type")
+            return Err(AllocationLimit::MemoryType.into());
         }
         let allocation = match gpu.budget.reserve(req.size) {
             Ok(allocation) => allocation,
@@ -1032,6 +1165,24 @@ impl Buffer {
         });
         Ok(Self { inner, size, local })
     }
+    // Fill an idle allocation while a different buffer is being submitted.
+    // Commands retain their buffers, so an outstanding copy precludes unique access.
+    pub(super) fn stage_exclusive(&mut self, offset: usize, bytes: &[u8]) -> Result<()> {
+        ensure!(
+            self.mapped()
+                && self.coherent()
+                && offset
+                    .checked_add(bytes.len())
+                    .is_some_and(|end| end <= self.size),
+            "invalid Vulkan staging write"
+        );
+        let inner = Arc::get_mut(&mut self.inner).context("Vulkan staging buffer still in use")?;
+        // SAFETY: the coherent mapping is exclusive, in bounds, and never
+        // exposed as a source slice. The next submit follows the host join.
+        unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), inner.mapped.add(offset), bytes.len()) };
+        Ok(())
+    }
+
     pub(crate) fn write(&self, offset: usize, bytes: &[u8]) -> Result<()> {
         let end = offset
             .checked_add(bytes.len())
@@ -1508,6 +1659,43 @@ pub(crate) struct Command {
     timestamps_omitted: usize,
 }
 
+// Staging is packed in selection order. Destination slots can arrive in
+// any order, but each must own one disjoint, full column.
+fn column_regions(
+    regions: &mut [vk::BufferCopy],
+    slots: &[usize],
+    stride: usize,
+    src_bytes: usize,
+    dst_bytes: usize,
+) -> Result<()> {
+    ensure!(
+        stride != 0 && stride % 4 == 0 && !slots.is_empty() && slots.len() == regions.len(),
+        "invalid Vulkan column copy layout"
+    );
+    ensure!(
+        slots.len() <= src_bytes / stride && u32::try_from(slots.len()).is_ok(),
+        "Vulkan column staging overflow"
+    );
+    let capacity = dst_bytes / stride;
+    for (i, (region, &slot)) in regions.iter_mut().zip(slots).enumerate() {
+        ensure!(slot < capacity, "Vulkan column destination out of bounds");
+        *region = vk::BufferCopy::default()
+            .src_offset((i * stride) as u64)
+            .dst_offset((slot * stride) as u64)
+            .size(stride as u64);
+    }
+    if !slots.is_sorted() {
+        regions.sort_unstable_by_key(|r| r.dst_offset);
+    }
+    ensure!(
+        regions
+            .windows(2)
+            .all(|w| w[0].dst_offset != w[1].dst_offset),
+        "overlapping Vulkan column destinations"
+    );
+    Ok(())
+}
+
 impl Command {
     fn create(gpu: Arc<GpuInner>) -> Result<Self> {
         let pool = unsafe {
@@ -1621,8 +1809,8 @@ impl Command {
             )
         };
         // Avoid allocating or cloning strings unless timestamp queries are active.
-        let entry = if kind == "copy" {
-            "copy".to_owned()
+        let entry = if kind != "dispatch" {
+            kind.to_owned()
         } else {
             self.programs
                 .last()
@@ -1740,18 +1928,30 @@ impl Command {
         self.timestamp_end(timing);
         Ok(())
     }
-    pub(crate) fn clear_counter(&mut self, b: &Buffer) -> Result<()> {
+    // Record a word fill for the initial margin prefix. The label copy in
+    // the same command writes only the disjoint suffix.
+    pub(super) fn fill_prefix(&mut self, b: &Buffer, bytes: usize, word: u32) -> Result<()> {
         ensure!(
-            !self.finished && Arc::ptr_eq(&self.gpu, &b.inner.gpu) && b.size >= 4,
-            "invalid packed histogram counter"
+            !self.finished && Arc::ptr_eq(&self.gpu, &b.inner.gpu),
+            "invalid Vulkan fill buffer"
         );
+        ensure!(
+            bytes > 0 && bytes % 4 == 0 && bytes <= b.size,
+            "invalid Vulkan fill size"
+        );
+        // All buffers have TRANSFER_DST usage. Retain the destination through
+        // completion just as copy_regions retains its source and destination.
         unsafe {
             self.gpu
                 .device
-                .cmd_fill_buffer(self.raw, b.inner.raw, 0, 4, 0)
+                .cmd_fill_buffer(self.raw, b.inner.raw, 0, bytes as u64, word)
         };
         self.buffers.push(b.clone());
         Ok(())
+    }
+
+    pub(crate) fn clear_counter(&mut self, b: &Buffer) -> Result<()> {
+        self.fill_prefix(b, 4, 0)
     }
     pub(crate) fn indirect(&mut self, b: &Buffer, offset: usize) -> Result<()> {
         ensure!(
@@ -1781,12 +1981,6 @@ impl Command {
         len: usize,
     ) -> Result<()> {
         ensure!(
-            !self.finished
-                && Arc::ptr_eq(&self.gpu, &src.inner.gpu)
-                && Arc::ptr_eq(&self.gpu, &dst.inner.gpu),
-            "invalid Vulkan copy buffers"
-        );
-        ensure!(
             len > 0
                 && so.checked_add(len).is_some_and(|x| x <= src.size)
                 && doff.checked_add(len).is_some_and(|x| x <= dst.size),
@@ -1796,11 +1990,48 @@ impl Command {
             .src_offset(so as u64)
             .dst_offset(doff as u64)
             .size(len as u64)];
+        self.copy_regions(src, dst, &region)
+    }
+
+    pub(super) fn copy_columns(
+        &mut self,
+        src: &Buffer,
+        dst: &Buffer,
+        slots: &[usize],
+        stride: usize,
+    ) -> Result<()> {
+        ensure!(!src.same(dst), "aliased Vulkan column copy buffers");
+        // Ordinary staging holds at most two groups. Reused metadata can
+        // hold a larger batch for short columns.
+        let mut inline = [vk::BufferCopy::default(); 2 * super::REUSE_COLUMNS];
+        let mut spill;
+        let regions = if slots.len() <= inline.len() {
+            &mut inline[..slots.len()]
+        } else {
+            spill = vec![vk::BufferCopy::default(); slots.len()];
+            spill.as_mut_slice()
+        };
+        column_regions(regions, slots, stride, src.size, dst.size)?;
+        self.copy_regions(src, dst, regions)
+    }
+
+    fn copy_regions(
+        &mut self,
+        src: &Buffer,
+        dst: &Buffer,
+        regions: &[vk::BufferCopy],
+    ) -> Result<()> {
+        ensure!(
+            !self.finished
+                && Arc::ptr_eq(&self.gpu, &src.inner.gpu)
+                && Arc::ptr_eq(&self.gpu, &dst.inner.gpu),
+            "invalid Vulkan copy buffers"
+        );
         let timing = self.timestamp_begin("copy");
         unsafe {
             self.gpu
                 .device
-                .cmd_copy_buffer(self.raw, src.inner.raw, dst.inner.raw, &region)
+                .cmd_copy_buffer(self.raw, src.inner.raw, dst.inner.raw, regions)
         };
         self.timestamp_end(timing);
         self.buffers.push(src.clone());
@@ -1879,6 +2110,56 @@ impl Drop for Command {
 #[cfg(test)]
 mod limit_tests {
     use super::*;
+
+    #[test]
+    fn column_copies_preserve_staging_order_for_sparse_slots() {
+        let mut regions = [vk::BufferCopy::default(); 3];
+        column_regions(&mut regions, &[5, 0, 3], 12, 36, 72).unwrap();
+        assert_eq!(
+            regions.map(|r| (r.src_offset, r.dst_offset, r.size)),
+            [(12, 0, 12), (24, 36, 12), (0, 60, 12)]
+        );
+        column_regions(&mut regions[..1], &[2], 4, 4, 12).unwrap();
+        assert_eq!(regions[0].dst_offset, 8);
+    }
+
+    #[test]
+    fn column_copies_reject_overlap_and_invalid_ranges() {
+        let valid = |slots: &[usize], stride, src, dst| {
+            let mut regions = vec![vk::BufferCopy::default(); slots.len()];
+            column_regions(&mut regions, slots, stride, src, dst).is_ok()
+        };
+        assert!(!valid(&[], 4, 4, 4));
+        assert!(!valid(&[1, 0, 1], 4, 12, 12));
+        assert!(!valid(&[0, 1], 4, 7, 8));
+        assert!(!valid(&[1], 4, 4, 7));
+        assert!(!valid(&[usize::MAX], 4, 4, usize::MAX));
+        assert!(!valid(&[0], 0, 4, 4));
+        assert!(!valid(&[0], 3, 4, 4));
+    }
+
+    #[test]
+    fn optional_allocations_only_recover_from_resource_limits() {
+        let budget = Arc::new(AllocationBudget::new(8, 1));
+        assert!(allocation_unavailable(&budget.reserve(9).err().unwrap()));
+        let _live = budget.reserve(4).unwrap();
+        assert!(allocation_unavailable(&budget.reserve(1).err().unwrap()));
+        let driver = |code: vk::Result| anyhow::Error::new(code).context("allocate Vulkan memory");
+        let attempt = |code| optional_allocation::<()>(Err(driver(code)));
+        for code in [
+            vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
+            vk::Result::ERROR_OUT_OF_POOL_MEMORY,
+            vk::Result::ERROR_MEMORY_MAP_FAILED,
+        ] {
+            assert!(attempt(code).unwrap().is_none());
+        }
+        let lost = attempt(vk::Result::ERROR_DEVICE_LOST).unwrap_err();
+        assert_eq!(
+            lost.downcast_ref::<vk::Result>(),
+            Some(&vk::Result::ERROR_DEVICE_LOST)
+        );
+        assert!(optional_allocation::<()>(Err(anyhow::anyhow!("unknown failure"))).is_err());
+    }
 
     #[test]
     fn allocation_slots_follow_the_last_owner_per_device() {

@@ -1,6 +1,6 @@
 [package]
 name = "ferrisboost"
-version = "0.2.0-rc.1"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.88"
 license = "Apache-2.0"
@@ -69,6 +69,7 @@ strip = "symbols"
 [features]
 # Python 绑定。默认不开:普通 cargo test 不该需要 Python 头文件,
 # 而且 extension-module 会让 Python 符号在链接期缺失,单测跑不了。
-python = ["dep:pyo3", "dep:numpy", "dep:ash", "dep:bytemuck"]
+python = ["dep:pyo3", "dep:numpy", "vulkan"]
+vulkan = ["dep:ash", "dep:bytemuck"]
 # 预编译 PTX 随仓库分发;默认构建不需要 CUDA toolkit 或 driver。
 cuda = ["dep:cudarc"]

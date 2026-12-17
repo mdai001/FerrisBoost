@@ -1,16 +1,10 @@
-//! 计算后端。
+//! Training backends. CPU support is always available.
 //!
-//! 阶段 1 只有 cpu。阶段 3 加 cuda —— 那时 hist::build 和
-//! split::best_split_in_block 各有两个实现,满足同一签名契约,
-//! 用同样的输入对拍验证。
-//!
-//! 边界原则:C++ 侧只暴露 C 接口(裸指针 + 长度),无 struct、
-//! 无模板、无析构。所有内存的分配和生命周期归 Rust 管。
-//! 这样 unsafe 全部集中在一层薄封装里,而且将来 hipify 只动
-//! .cu 内部,签名不变。
+//! Enable the `cuda` or `vulkan` Cargo feature for GPU acceleration.
+//! Use `ferrisboost::vulkan` for the public Vulkan training and prediction API.
 
 pub mod cpu;
-#[cfg(feature = "python")]
+#[cfg(feature = "vulkan")]
 pub(crate) mod vulkan;
 
 #[cfg(feature = "cuda")]

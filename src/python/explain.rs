@@ -1,13 +1,11 @@
 //! Python glue for feature importance, SHAP contributions / interactions and
 //! leaf indices (`Model.get_score`, `Model.predict(pred_contribs=...)`).
-//! The numerics live in `crate::explain`; this layer only resolves inputs
-//! (NumPy arrays or file specs), picks the worker count and shapes the output.
-//!
-//! The values come from the CPU by default and from the device with
-//! `use_gpu=True` (`crate::backend::cuda::GpuExplainModel`); both are
-//! bit-identical, so this layer only picks the engine.
+//! Input binding and output shapes are shared across CPU, CUDA and Vulkan.
 
-use numpy::ndarray::IxDyn;
+#[path = "vulkan_explain.rs"]
+mod vulkan_explain;
+
+use numpy::ndarray::{ArrayView2, IxDyn};
 
 use super::*;
 use crate::explain::{Explainer, Kind};
@@ -256,7 +254,7 @@ impl PyModel {
         use_gpu: bool,
         missing: f32,
         margin: Option<&[f32]>,
-        leaf_device: Option<&str>,
+        vulkan_device: Option<&str>,
     ) -> PyResult<Bound<'py, PyAny>> {
         guard(|| {
             let kind = request.kind()?;
@@ -270,6 +268,18 @@ impl PyModel {
                 .unwrap_or(self.inner.trees.len())
                 .min(self.inner.trees.len());
             let explainer = Explainer::new(&self.inner, upto, kind).map_err(to_py_err)?;
+            let (leaf_device, mut shap) = match (vulkan_device, kind) {
+                (Some(selector), Kind::Leaf) => (Some(selector), None),
+                (Some(selector), _) => {
+                    let session = py
+                        .detach(|| {
+                            vulkan_explain::Shap::open(selector, &self.inner, &explainer, kind)
+                        })
+                        .map_err(to_py_err)?;
+                    (None, Some(session))
+                }
+                (None, _) => (None, None),
+            };
             let gpu = self.explain_engine(use_gpu)?;
             let work_per_row = self
                 .prediction_work_per_row(upto)
@@ -286,9 +296,8 @@ impl PyModel {
                 // Compact feature remapping preserves the node order within each tree.
                 let (projected, vk) = if let Some(selector) = leaf_device {
                     let compact = self.inference_model().map_err(to_py_err)?;
-                    let session = vulkan_predict::Session::open_leaves(
-                        py, selector, compact.model(), upto,
-                    )?;
+                    let session =
+                        vulkan_predict::Session::open_leaves(py, selector, compact.model(), upto)?;
                     (compact.canonical_features().to_vec(), Some(session))
                 } else {
                     (self.inner.used_split_features(upto), None)
@@ -324,23 +333,31 @@ impl PyModel {
                             &self.inner.feature_types,
                             self.inner.categories.as_deref(),
                             |batch, n_rows| {
-                                let workers = resolved_predict_workers(
-                                    predict_threads,
-                                    predict_worker_cap,
-                                    n_rows,
-                                    work_per_row,
-                                );
                                 let batch_margin = match margin {
                                     Some(m) => {
+                                        let end = row_offset
+                                            .checked_add(n_rows)
+                                            .and_then(|rows| rows.checked_mul(k))
+                                            .context("base_margin size overflow")?;
                                         anyhow::ensure!(
-                                            (row_offset + n_rows) * k <= m.len(),
+                                            end <= m.len(),
                                             "base_margin has fewer rows than the data"
                                         );
-                                        Some(&m[row_offset * k..(row_offset + n_rows) * k])
+                                        Some(&m[row_offset * k..end])
                                     }
                                     None => None,
                                 };
                                 row_offset += n_rows;
+                                if let Some(session) = shap.as_mut() {
+                                    let view =
+                                        ArrayView2::from_shape((n_rows, projected.len()), batch)?;
+                                    return session.append(
+                                        view,
+                                        (!full_width).then_some(projected.as_slice()),
+                                        batch_margin,
+                                        &mut out,
+                                    );
+                                }
                                 if let Some(session) = vk.as_ref() {
                                     return Python::attach(|py| -> anyhow::Result<()> {
                                         let x = PyArray1::from_slice(py, batch)
@@ -367,6 +384,12 @@ impl PyModel {
                                     }
                                     &full[..]
                                 };
+                                let workers = resolved_predict_workers(
+                                    predict_threads,
+                                    predict_worker_cap,
+                                    n_rows,
+                                    work_per_row,
+                                );
                                 out.extend(explain_batch(
                                     &explainer,
                                     &gpu,
@@ -383,7 +406,7 @@ impl PyModel {
                     })
                     .map_err(|e| PyValueError::new_err(format!("{e}")))?;
                 if let Some(m) = margin {
-                    if m.len() != rows * k {
+                    if rows.checked_mul(k) != Some(m.len()) {
                         return Err(PyValueError::new_err(format!(
                             "base_margin has {} values, the files have {rows} rows x {k} outputs",
                             m.len()
@@ -413,13 +436,24 @@ impl PyModel {
                 )));
             }
             if let Some(selector) = leaf_device {
-                if margin.is_some_and(|m| n_rows.checked_mul(self.inner.num_outputs()) != Some(m.len())) {
-                    return Err(PyValueError::new_err("base_margin length does not match rows and outputs"));
+                if margin
+                    .is_some_and(|m| n_rows.checked_mul(self.inner.num_outputs()) != Some(m.len()))
+                {
+                    return Err(PyValueError::new_err(
+                        "base_margin length does not match rows and outputs",
+                    ));
                 }
-                let mut session = vulkan_predict::Session::open_leaves(py, selector, &self.inner, upto)?;
+                let mut session =
+                    vulkan_predict::Session::open_leaves(py, selector, &self.inner, upto)?;
                 let result = session.leaves(py, &x, upto)?;
                 session.close(py)?;
                 return Ok(result.into_any());
+            }
+            if let Some(mut session) = shap {
+                let mut out = Vec::new();
+                py.detach(|| session.append(view, None, margin, &mut out))
+                    .map_err(to_py_err)?;
+                return self.explain_array(py, out, kind, n_rows, upto);
             }
             let gathered;
             let rows: &[f32] = if x.is_c_contiguous() {

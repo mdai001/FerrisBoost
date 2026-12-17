@@ -456,6 +456,13 @@ fn level_partition(@builtin(workgroup_id) group: vec3<u32>,
             row = level_row(start + index);
             let bin = row_bin(feature, row, width);
             take = select(bin < cut, missing_left, bin == missing);
+            let category = metadata.data[job + 6u];
+            if category != 0u && bin != missing {
+                // The final 32 bytes of a rule packet hold the right-hand set.
+                let mask = winners[category - 1u];
+                let words = select(mask.right, mask.reserved_words, bin >= 128u);
+                take = (words[(bin / 32u) % 4u] & (1u << (bin % 32u))) == 0u;
+            }
         }
         var rank = u32(take);
         ranks[lane] = rank;

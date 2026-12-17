@@ -612,6 +612,15 @@ impl StreamingMemModel {
     }
 }
 
+/// Resident blocks have their own streams and never lease a staging slot.
+pub(crate) fn staging_slots(streams: u64, resident: u64, total: u64) -> u64 {
+    if total != 0 && resident == total {
+        0
+    } else {
+        streams
+    }
+}
+
 /// GPU **streaming** 的显存计划。`report()` 不需要 profile 模式就能看到。
 #[derive(Clone, Debug)]
 pub struct GpuStreamingPlan {
@@ -817,7 +826,7 @@ impl GpuStreamingPlan {
             } else {
                 physical
             };
-            let cost = model.peak_for_layout(width, self.resolved_hist_streams, slots);
+            let cost = model.peak_for_layout(width, 0, slots);
             (cost <= budget).then_some((physical, cost, width, blocks))
         });
         let Some((physical, cost, width, blocks)) = best else {
@@ -938,14 +947,18 @@ fn fill_residency(plan: &mut GpuStreamingPlan, explicit: Option<usize>, model: &
     let cols = plan.resolved_cols_per_block;
     let streams = plan.resolved_hist_streams;
     let total = plan.physical_blocks;
-    let capacity = model.resident_capacity(budget, cols, streams, total);
+    // The fully resident endpoint drops every staging slot, so the cost
+    // need not be monotone across this last transition. Price it separately.
+    let full_peak = model.peak_for_layout(cols, 0, total);
     // 显式给值时完全尊重,但仍然夹到物理块数 —— 多出来的 slot 会被真的
     // 分配出来却永远用不上。
     plan.resident_blocks = match explicit {
         Some(n) => (n as u64).min(total),
-        None => capacity,
+        None if full_peak <= budget => total,
+        None => model.resident_capacity(budget, cols, streams, total),
     };
-    plan.estimated_peak = model.peak_for_layout(cols, streams, plan.resident_blocks);
+    let slots = staging_slots(streams, plan.resident_blocks, total);
+    plan.estimated_peak = model.peak_for_layout(cols, slots, plan.resident_blocks);
 }
 
 /// 架构上友好的候选块宽。/// 架构上友好的候选块宽。不细扫每个整数 —— 没有证据表明整数粒度有意义,
@@ -1387,7 +1400,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(p.resident_blocks, 2);
-        assert_eq!(p.estimated_peak, 220);
+        // Both blocks are resident. Only their own slots remain.
+        assert_eq!(p.estimated_peak, 100 + 2 * (2 * (10 + 5) + 20));
         assert!(
             p.estimated_peak > budget,
             "explicit residency remains an override"
@@ -1499,6 +1513,44 @@ mod resolve_tests {
     const GB: u64 = 1024 * 1024 * 1024;
 
     #[test]
+    fn full_residency_drops_only_the_staging_slots() {
+        let model = StreamingMemModel::new(380_000, 255, 2, 16, true, false)
+            .with_resident_split_cache(255, 16);
+        let cols = 334;
+        let full = model.peak_for_layout(cols, 0, 6);
+        let mut plan = resolve_gpu_streaming_plan(
+            Some(cols as usize),
+            Some(2),
+            None,
+            2000,
+            8 * GB,
+            8 * GB,
+            |_| model,
+        )
+        .unwrap();
+        plan.free_vram = plan.reserve + full;
+        fill_residency(&mut plan, None, &model);
+        assert_eq!((plan.resident_blocks, plan.resolved_hist_streams), (6, 2));
+        assert_eq!(plan.estimated_peak, full);
+        plan.free_vram -= 1;
+        fill_residency(&mut plan, None, &model);
+        assert!(plan.resident_blocks < 6);
+        assert_eq!(
+            plan.estimated_peak,
+            model.peak_for_layout(cols, 2, plan.resident_blocks)
+        );
+        assert!(plan.estimated_peak < full);
+        for resident in [0, 5, 6] {
+            fill_residency(&mut plan, Some(resident), &model);
+            let slots = if resident == 6 { 0 } else { 2 };
+            assert_eq!(
+                plan.estimated_peak,
+                model.peak_for_layout(cols, slots, resident as u64)
+            );
+        }
+    }
+
+    #[test]
     fn independent_transfers_determine_staging() {
         let plan = |blocks, resident, streams| {
             resolve_gpu_streaming_plan_for_blocks(
@@ -1536,7 +1588,7 @@ mod resolve_tests {
         p.fit_score_wave(&model, 2000, 2, 0.5, 256 * 200);
         assert_eq!((p.resolved_cols_per_block, p.physical_blocks), (800, 5));
         p = base.clone();
-        p.free_vram = p.reserve + model.peak_for_layout(400, 1, 10) - 1;
+        p.free_vram = p.reserve + model.peak_for_layout(400, 0, 10) - 1;
         p.fit_score_wave(&model, 2000, 2, 1., 256 * 200);
         assert_eq!(p.resolved_cols_per_block, base.resolved_cols_per_block);
         p = base.clone();
@@ -1554,8 +1606,8 @@ mod resolve_tests {
         assert_eq!((p.resolved_cols_per_block, p.resident_blocks), (668, 6));
         // One narrow column and 1999 wide ones need 7 and 8 slots,
         // respectively. Homogeneous counts alone would underprice both.
-        assert_eq!(p.estimated_peak, model.peak_for_layout(668, 1, 7));
-        let adjacent = model.peak_for_layout(572, 1, 8);
+        assert_eq!(p.estimated_peak, model.peak_for_layout(668, 0, 7));
+        let adjacent = model.peak_for_layout(572, 0, 8);
         assert!(adjacent < p.estimated_peak);
         let mut q = base.clone();
         q.free_vram = q.reserve + adjacent;

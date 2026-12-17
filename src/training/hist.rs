@@ -9,8 +9,24 @@ use rayon::prelude::*;
 use crate::bins::BinCode;
 use crate::types::{GradPairFixed, RowId};
 
+/// Additional selection rules for one resident column block.
+pub struct SplitRules<'a> {
+    pub ids: &'a [crate::types::FeatId],
+    pub categories: &'a [bool],
+    pub bounds: &'a [crate::split::NodeBounds],
+    pub allowed: &'a dyn Fn(usize, crate::types::FeatId) -> bool,
+    pub params: &'a crate::types::TrainParams,
+    pub symmetric: bool,
+}
+
 /// Optional training-scoped accelerator for accumulating exact histograms.
 pub trait HistogramBackend: Send + Sync {
+    /// Opt into Vulkan's training policy. Custom histogram executors retain
+    /// host-managed gradients unless they request deferred quantization.
+    fn is_vulkan(&self) -> bool {
+        false
+    }
+
     fn build(
         &self,
         data: crate::bins::BinSlice<'_>,
@@ -19,6 +35,36 @@ pub trait HistogramBackend: Send + Sync {
         pairs: &[GradPairFixed],
         targets: &mut [(&[RowId], &mut [GradPairFixed])],
     ) -> anyhow::Result<()>;
+
+    /// Opt into constrained and joint scoring before retaining any columns.
+    fn begin_rules(
+        &self,
+        _pairs: &[GradPairFixed],
+        _bytes: usize,
+        _width: usize,
+        _bins: usize,
+        _physical_blocks: usize,
+    ) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rule_level(
+        &self,
+        _block: usize,
+        _depth: usize,
+        _shape: Option<(usize, usize)>,
+        _data: Option<crate::bins::BinSlice<'_>>,
+        _selected: Option<&[usize]>,
+        _offsets: &[u32],
+        _rows: &[RowId],
+        _nodes: &[[u32; 4]],
+        _totals: &[GradPairFixed],
+        _scales: [f64; 2],
+        _rules: SplitRules<'_>,
+    ) -> anyhow::Result<Vec<Option<crate::split::SplitCandidate>>> {
+        anyhow::bail!("backend did not enable constrained levels")
+    }
 
     /// Publish a fresh immutable gradient generation before parallel root work.
     /// Return true only after reserving all selected streaming tiles.
@@ -39,6 +85,8 @@ pub trait HistogramBackend: Send + Sync {
     /// Retain a numeric block across depthwise levels and return block-local winners.
     /// `None` declines support at the root; after returning `Some`, implementations
     /// are expected to handle the remaining levels using their retained state.
+    /// A backend that already took ownership of rows or fixed pairs must
+    /// handle the root too, since build() requires both on the host.
     #[allow(clippy::too_many_arguments)]
     fn level(
         &self,
@@ -204,6 +252,15 @@ pub trait HistogramBackend: Send + Sync {
     /// nodes store physical block, column, cut, missing-left, left and right.
     /// A leaf starts with u32::MAX and its value bits. The packet is scratch.
     /// Returning false leaves predictions untouched for host descent.
+    fn update_from_rules(
+        &self,
+        _tree: &mut [[u32; 6]],
+        _masks: &[u32],
+        _pred: &mut [f32],
+    ) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
     fn update_from_bins(&self, _tree: &mut [[u32; 6]], _pred: &mut [f32]) -> anyhow::Result<bool> {
         Ok(false)
     }

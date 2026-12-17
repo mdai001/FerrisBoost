@@ -45,7 +45,15 @@ fn traverse(@builtin(workgroup_id) group: vec3<u32>,
         let shift = select((pos & 3u) * 8u, (pos & 1u) * 16u, wide);
         let missing = select(255u, 65535u, wide);
         let bin = (word >> shift) & missing;
-        let left = select(bin < metadata[base + 2u], metadata[base + 3u] != 0u, bin == missing);
+        // @category_route
+        let cut = metadata[base + 2u];
+        let route = metadata[base + 3u];
+        var left = select(bin < cut, (route & 1u) != 0u, bin == missing);
+        if (route & 2u) != 0u && bin != missing {
+            let at = 4u + node_count * 6u + cut + bin / 32u;
+            left = (metadata[at] & (1u << (bin % 32u))) == 0u;
+        }
+        // @route_end
         node = metadata[base + select(5u, 4u, left)];
     }
 }

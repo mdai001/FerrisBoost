@@ -35,7 +35,16 @@ fn narrow_bins_match_signed_cpu_sums() -> Result<()> {
     let bins = *offsets.last().unwrap() as usize;
     // Exercise all programs on exactly the same adversarial data,
     // independently of the choice for this device.
+    let supported = |mode| match mode {
+        Mode::Shared64 => gpu.shared64,
+        Mode::Batch2Large => gpu.max_threads >= LARGE_LANES,
+        _ => true,
+    };
     for (mode, code) in [
+        (
+            Mode::Batch2Large,
+            include_bytes!("../shaders/batch2_root.spv").as_slice(),
+        ),
         (
             Mode::Batch2,
             include_bytes!("../shaders/batch2.spv").as_slice(),
@@ -53,7 +62,7 @@ fn narrow_bins_match_signed_cpu_sums() -> Result<()> {
             include_bytes!("../shaders/narrow_shared.spv").as_slice(),
         ),
     ] {
-        if mode == Mode::Shared64 && !gpu.shared64 {
+        if !supported(mode) {
             continue;
         }
         pipelines
@@ -66,7 +75,7 @@ fn narrow_bins_match_signed_cpu_sums() -> Result<()> {
         b.write(0, bytes)?;
         Ok(b)
     };
-    for n in [1023usize, 1024, 1025, 8193] {
+    for n in [1023usize, 1024, 1025, 2047, 2048, 2049, 8193] {
         let mut codes = vec![255u8; n * features];
         let mut pairs = Vec::<[i64; 2]>::new();
         let mut expected = vec![[0i64; 2]; bins];
@@ -108,8 +117,14 @@ fn narrow_bins_match_signed_cpu_sums() -> Result<()> {
         let args = [
             &data, &layout, &pairs, &meta, &output, &unused, &unused, &unused,
         ];
-        for mode in [Mode::Planar32, Mode::Shared64, Mode::Batch, Mode::Batch2] {
-            if mode == Mode::Shared64 && !gpu.shared64 {
+        for mode in [
+            Mode::Planar32,
+            Mode::Shared64,
+            Mode::Batch,
+            Mode::Batch2,
+            Mode::Batch2Large,
+        ] {
+            if !supported(mode) {
                 continue;
             }
             output.write(0, &vec![0xa5; bins * 16])?;
@@ -119,9 +134,10 @@ fn narrow_bins_match_signed_cpu_sums() -> Result<()> {
             cmd.dispatch([(bins as u32).div_ceil(64), 1, 1])?;
             cmd.barrier();
             cmd.bind(pipelines.program(mode), &args)?;
+            let hist = Histogram::Narrow(mode);
             cmd.dispatch([
-                n.div_ceil(TILE) as u32,
-                Histogram::Narrow(mode).groups(&offsets),
+                n.div_ceil(hist.tile_rows()) as u32,
+                hist.groups(&offsets),
                 1,
             ])?;
             cmd.host_barrier();
@@ -197,4 +213,139 @@ fn short_resident_stripes_need_a_dense_frontier_and_enough_row_groups() {
             None
         );
     }
+}
+
+#[test]
+fn root_batches_preserve_parallel_work_and_fall_back_on_limits() {
+    let stripe = STRIPE as usize;
+    for subgroup in [16u32, 32, 64] {
+        let n = LARGE_TILE * subgroup as usize;
+        let choose = |cols, rows| large_grid(cols, rows, subgroup, LARGE_LANES);
+        assert!(choose(stripe, n));
+        assert!(!choose(stripe, n - 1));
+        assert!(choose(2 * stripe, n / 2));
+        assert!(!choose(stripe - 1, n));
+        assert!(!choose(stripe * 64, LARGE_TILE));
+        assert!(!large_grid(stripe, n, subgroup, LARGE_LANES - 1));
+    }
+    assert!(!large_grid(stripe, usize::MAX, 0, LARGE_LANES));
+    let offsets = vec![0; stripe + 2];
+    let root = Histogram::Narrow(Mode::Batch2Large);
+    assert_eq!(root.groups(&offsets), 2);
+    assert_eq!(root.tile_rows(), 2048);
+    assert_eq!(Histogram::Narrow(Mode::Batch2).tile_rows(), TILE);
+}
+
+#[test]
+fn child_batches_require_full_tiles_on_average() {
+    let mut jobs = [[0; 7]; 2];
+    jobs[0][3] = (4 * LARGE_TILE - 1) as u32;
+    assert_eq!(child_scan_budget(&jobs), None);
+    jobs[1][3] = 2;
+    assert_eq!(child_scan_budget(&jobs), Some(2 * LARGE_TILE));
+    assert_eq!(child_scan_budget(&[]), None);
+    assert_eq!(
+        Histogram::PreparedNarrow(Mode::Batch2Large).tile_rows(),
+        LARGE_TILE
+    );
+}
+
+#[test]
+#[ignore = "requires Vulkan storage-buffer int64 atomics and 512 threads"]
+fn batch2_large_compact_children_match_cpu_sums() -> Result<()> {
+    let gpu = Gpu::new(0, None)?;
+    ensure!(
+        gpu.atomic64 && gpu.max_threads >= LARGE_LANES && gpu.shared_bytes >= 2 * COLUMN_BYTES,
+        "unsupported test device"
+    );
+    let mode = Mode::Batch2Large;
+    let hist = Histogram::Narrow(mode);
+    let mut narrow = Narrow::default();
+    ensure!(narrow.available(&gpu, mode), "missing Batch2Large pipeline");
+    let clear = gpu.program(RESIDENT, "level_clear", BINDINGS)?;
+
+    let mut nodes = Vec::new();
+    let mut count = 0;
+    for len in [1023, 1024, 1025, 2047, 2048, 2049] {
+        nodes.push([count, len, u32::MAX, 0]);
+        count += len;
+    }
+    nodes.insert(1, [0, 0, 0, 0]); // Derived sibling must retain the fill pattern.
+    let tiles = compact_tiles(&nodes, gpu.grid[0] as usize, hist.tile_rows());
+    assert_eq!(tiles.len(), 7);
+    let n = 2 * count as usize;
+    let mut rows = vec![0u32]; // Nonzero arena source, then reversed odd row IDs.
+    rows.extend((0..count).rev().map(|i| 2 * i + 1));
+
+    let layout = [0u32, 3, 258, 265, 2, 0, 1];
+    let (offsets, slots) = layout.split_at(4);
+    let bins = offsets[3] as usize;
+    let mut codes = vec![255u8; n * slots.len()];
+    let mut pairs = vec![[0i64; 2]; n];
+    let mut expected = vec![[0i64; 2]; nodes.len() * bins];
+    expected[bins..2 * bins].fill([-1; 2]);
+    for (node, &[start, len, _, _]) in nodes.iter().enumerate() {
+        for i in start..start + len {
+            let row = rows[1 + i as usize] as usize;
+            pairs[row] = match row % 13 {
+                8 => [0, 0],
+                0..=2 => [0x2_ffff_fffe, 0x1_ffff_fffb],
+                _ => [-0x1_0000_0001, 0x1_ffff_fffb],
+            };
+            for (f, &slot) in slots.iter().enumerate() {
+                if (row + f) % 17 == 0 {
+                    continue;
+                }
+                let width = (offsets[f + 1] - offsets[f]) as usize;
+                let bin = (row * 31 + f) % width;
+                codes[slot as usize * n + row] = bin as u8;
+                let dst = &mut expected[node * bins + offsets[f] as usize + bin];
+                dst[0] += pairs[row][0];
+                dst[1] += pairs[row][1];
+            }
+        }
+    }
+
+    let children = nodes.len() as u32;
+    let features = slots.len() as u32;
+    let mut meta = vec![0u32; 16];
+    meta[..8].copy_from_slice(&[n as u32, features, bins as u32, 1, children, 1, 0, 1]);
+    meta[15] = 8 * children;
+    for node in nodes {
+        meta.extend(node);
+        meta.extend([0; 4]);
+    }
+    meta.extend_from_slice(&tiles);
+    let upload = |bytes: &[u8]| -> Result<Buffer> {
+        let b = gpu.buffer(bytes.len().next_multiple_of(4), false, false)?;
+        b.write(0, bytes)?;
+        Ok(b)
+    };
+    let data = upload(&codes)?;
+    let layout = upload(cast_slice(&layout))?;
+    let pairs = upload(cast_slice(&pairs))?;
+    let meta = upload(cast_slice(&meta))?;
+    let arena = upload(cast_slice(&rows))?;
+    let unused = upload(&[0; 64])?;
+    let mut actual = vec![[-1i64; 2]; expected.len()];
+    let output = gpu.buffer(actual.len() * 16, false, true)?;
+    output.write(0, cast_slice(&actual))?;
+    let args = [
+        &data, &layout, &pairs, &meta, &output, &unused, &unused, &arena,
+    ];
+    let mut cmd = gpu.command()?;
+    cmd.barrier();
+    cmd.bind(&clear, &args)?;
+    cmd.dispatch([(bins as u32).div_ceil(64), children, 1])?;
+    cmd.barrier();
+    cmd.bind(narrow.program(mode), &args)?;
+    cmd.dispatch([tiles.len() as u32, hist.groups(offsets), 1])?;
+    cmd.host_barrier();
+    cmd.finish()?;
+    gpu.submit(&[&cmd])?;
+    output.read(0, cast_slice_mut(&mut actual))?;
+    for (i, (got, want)) in actual.iter().zip(&expected).enumerate() {
+        assert_eq!(got, want, "node={} bin={}", i / bins, i % bins);
+    }
+    Ok(())
 }

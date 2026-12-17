@@ -13,7 +13,7 @@ struct RangeTotal {
     rows: u32,
 }
 
-var<workgroup> scan: array<array<RangeTotal, 128>, 2>;
+var<workgroup> scan: array<RangeTotal, 256>;
 
 // Two independent two's-complement additions modulo 2^64.
 fn add_pair(a: Pair, b: Pair) -> Pair {
@@ -63,22 +63,22 @@ fn reduce_root(@builtin(local_invocation_index) lane: u32) {
 
     // Scan the contiguous range totals, including empty lanes. The final
     // lane receives the root sum and the raw count even for an empty input.
-    scan[0][lane] = RangeTotal(sum, count);
+    scan[lane] = RangeTotal(sum, count);
     workgroupBarrier();
     var src = 0u;
     for (var step = 1u; step < LANES; step *= 2u) {
-        var value = scan[src][lane];
+        var value = scan[src + lane];
         if lane >= step {
-            let prior = scan[src][lane - step];
+            let prior = scan[src + lane - step];
             value.pair = add_pair(prior.pair, value.pair);
             value.rows += prior.rows;
         }
-        src = 1u - src;
-        scan[src][lane] = value;
+        src = LANES - src;
+        scan[src + lane] = value;
         workgroupBarrier();
     }
 
-    let inclusive = scan[src][lane];
+    let inclusive = scan[src + lane];
     let preceding = inclusive.rows - count;
     for (var g = first; g < end; g++) {
         summaries[8u * g] += preceding;

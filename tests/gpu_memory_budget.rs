@@ -79,7 +79,11 @@ fn resolved_higgs_plans_match_the_column_major_estimate() {
             let selected_model = make_model(plan.resolved_hist_streams);
             let peak = selected_model.peak_for_layout(
                 plan.resolved_cols_per_block,
-                plan.resolved_hist_streams,
+                if plan.resident_blocks == plan.physical_blocks {
+                    0
+                } else {
+                    plan.resolved_hist_streams
+                },
                 plan.resident_blocks,
             );
 

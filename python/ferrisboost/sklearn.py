@@ -57,6 +57,15 @@ scikit-learn 是**可选依赖**:`import ferrisboost` 不需要它;访问
 * `apply(X, iteration_range=None)` 返回每棵树的叶子节点号,形状 `(n_samples, n_trees)`,
   float32,与 `XGBModel.apply` 相同;有早停时默认用到 best_iteration。
 
+GPU estimators accept `gpu_memory_budget` in bytes for training and
+`device_quantize` for gradient quantization. Vulkan supports only
+`gpu_math="exact"`. Fast mode is CUDA-only.
+`device_quantize=True` keeps Vulkan training in Exact mode and supports
+streamed columns on compatible GPUs at depths 0 through 14. CUDA-specific histogram and
+residency controls remain available through `ferrisboost.train`. Prediction
+and `apply` use the configured device. The training alias `gpu` selects
+`cuda` when calling the native predictor. Use `get_booster()` for file I/O.
+
 Learning to rank: `FerrisBoostRanker` (`XGBRanker`), default `rank:ndcg`.
 `fit(X, y, qid=..., eval_set=..., eval_qid=...)` takes a per-row query id (rows sorted by
 it) or `group=` sizes; a pandas `qid` column in `X` works too. Weights are per query
@@ -89,7 +98,7 @@ except ImportError:  # pragma: no cover
     _validate_data = None
 
 from . import (CustomMetric, CustomObjective, Model, _arrow_table, _as_ref, _as_weights, _categories_wire, _frame_matrix, _is_pandas_frame,
-               _load_prior, _model_refs, _table_matrix, _value_ref, train)
+               _device_quantize, _gpu_memory_budget, _load_prior, _model_refs, _table_matrix, _value_ref, train)
 
 __all__ = ["FerrisBoostClassifier", "FerrisBoostRegressor", "FerrisBoostRanker"]
 
@@ -121,6 +130,8 @@ _PARAM_MAP = {
     "feature_weights": "feature_weights",
     "device": "device",
     "gpu_math": "gpu_math",
+    "device_quantize": "device_quantize",
+    "gpu_memory_budget": "gpu_memory_budget",
     "cols_per_block": "cols_per_block",
     "quantile_alpha": "quantile_alpha",
     "expectile_alpha": "expectile_alpha",
@@ -233,6 +244,8 @@ class _FerrisBoostBase(BaseEstimator):
         callbacks: list | None = None,
         device: str | None = None,
         gpu_math: str | None = None,
+        device_quantize: bool | None = None,
+        gpu_memory_budget: int | None = None,
         cols_per_block: int | None = None,
         quantile_alpha: float | Sequence[float] | None = None,
         expectile_alpha: float | None = None,
@@ -284,6 +297,8 @@ class _FerrisBoostBase(BaseEstimator):
         self.callbacks = callbacks
         self.device = device
         self.gpu_math = gpu_math
+        self.device_quantize = device_quantize
+        self.gpu_memory_budget = gpu_memory_budget
         self.cols_per_block = cols_per_block
         self.quantile_alpha = quantile_alpha
         self.expectile_alpha = expectile_alpha
@@ -327,13 +342,17 @@ class _FerrisBoostBase(BaseEstimator):
             value = getattr(self, name)
             if value is not None:
                 params[target] = value
+        if "device_quantize" in params:
+            params["device_quantize"] = _device_quantize(params["device_quantize"])
+        if "gpu_memory_budget" in params:
+            params["gpu_memory_budget"] = _gpu_memory_budget(params["gpu_memory_budget"])
         seed = _seed_of(self.random_state)
         if seed is not None:
             params["seed"] = seed
         # sklearn's n_jobs=-1 (and any negative value) means "all cores", which is
         # nthread=0 here; Rust takes an unsigned thread count.
-        if isinstance(params.get("nthread"), int) and params["nthread"] < 0:
-            params["nthread"] = 0
+        if "nthread" in params:
+            params["nthread"] = max(0, int(params["nthread"]))
         return params
 
     # ------------------------------------------------------------------ 输入
@@ -480,6 +499,11 @@ class _FerrisBoostBase(BaseEstimator):
         # Ranking: `ranking` carries qid / group, the validation sets' query ids and
         # tells that sample weights are per query group (not per row).
         per_group = ranking is not None
+        quantize = params.get("device_quantize")
+        if quantize is True and params.get("device") in (None, "cpu"):
+            raise ValueError("device_quantize=True requires a CUDA or Vulkan training device")
+        if quantize is False and params.get("gpu_math") == "fast":
+            raise ValueError('device_quantize=False is incompatible with gpu_math="fast"')
         if base_margin_eval_set is not None and not eval_set:
             raise ValueError("base_margin_eval_set was given without eval_set")
         if base_margin_eval_set is not None and len(base_margin_eval_set) != len(eval_set):
@@ -608,13 +632,26 @@ class _FerrisBoostBase(BaseEstimator):
 
     # ------------------------------------------------------------------ 预测
     def _iteration_range(self, iteration_range: tuple[int, int] | None) -> tuple[int, int]:
-        """XGBoost `_get_iteration_range`:没给(或 end == 0)且有早停,就用到最佳轮次。"""
-        if iteration_range is None or iteration_range[1] == 0:
-            best = self.get_booster().best_iteration
-            if best is not None:
-                return (0, int(best) + 1)
-            return (0, 0)
-        return (int(iteration_range[0]), int(iteration_range[1]))
+        """Only None and (0, 0) select the early-stopping default."""
+        if iteration_range is not None:
+            if not isinstance(iteration_range, (tuple, list)) or len(iteration_range) != 2:
+                raise ValueError("iteration_range must contain two nonnegative integers")
+            if any(isinstance(i, (bool, np.bool_)) or not isinstance(i, (int, np.integer))
+                   or i < 0 for i in iteration_range):
+                raise ValueError("iteration_range must contain two nonnegative integers")
+            begin, end = map(int, iteration_range)
+            if end and begin > end:
+                raise ValueError("iteration_range begin cannot exceed end")
+            if begin or end:
+                return begin, end
+        best = self.get_booster().best_iteration
+        return (0, 0 if best is None else int(best) + 1)
+
+    def _prediction_features(self, X: Any) -> Any:
+        return X
+
+    def _prediction_result(self, raw: np.ndarray, strict_shape: bool) -> np.ndarray:
+        return raw
 
     def _raw_predict(
         self,
@@ -622,17 +659,61 @@ class _FerrisBoostBase(BaseEstimator):
         output_margin: bool = False,
         iteration_range: tuple[int, int] | None = None,
         base_margin: Any = None,
+        **options: bool,
     ) -> np.ndarray:
         check_is_fitted(self, "_Booster")
-        X, _, _ = self._prepare_X(X, reset=False)
+        rounds = self._iteration_range(iteration_range)
+        X, _, _ = self._prepare_X(self._prediction_features(X), reset=False)
         return self._Booster.predict(
             np.ascontiguousarray(X, dtype=np.float32),
-            device=self.device,
+            device="cuda" if self.device == "gpu" else self.device,
+            predict_threads=0 if self.n_jobs is None else max(0, int(self.n_jobs)),
             output_margin=output_margin,
-            iteration_range=self._iteration_range(iteration_range),
+            iteration_range=rounds,
             missing=self.missing,
             base_margin=base_margin,
+            **options,
         )
+
+    def predict(
+        self,
+        X: Any,
+        *,
+        output_margin: bool = False,
+        iteration_range: tuple[int, int] | None = None,
+        base_margin: Any = None,
+        pred_contribs: bool = False,
+        approx_contribs: bool = False,
+        pred_interactions: bool = False,
+        pred_leaf: bool = False,
+        strict_shape: bool = False,
+    ) -> np.ndarray:
+        """Predict labels or values, raw margins, leaf indices or SHAP values.
+
+        Select at most one output mode. Approximation requires pred_contribs.
+        Explanation and leaf arrays retain Model.predict shapes and bypass
+        class decoding. With strict_shape, class labels have shape (n, 1).
+        None and (0, 0) use the best iteration when available. An explicit
+        (begin, 0) with begin > 0 selects all remaining boosting rounds.
+        CUDA explanations and leaf indices require ordinal zero.
+        """
+        check_is_fitted(self, "_Booster")
+        flags = dict(output_margin=output_margin, pred_contribs=pred_contribs,
+                     approx_contribs=approx_contribs, pred_interactions=pred_interactions,
+                     pred_leaf=pred_leaf, strict_shape=strict_shape)
+        for name, value in flags.items():
+            if not isinstance(value, (bool, np.bool_)):
+                raise ValueError(f"{name} must be True or False")
+            flags[name] = bool(value)
+        if sum((output_margin, pred_contribs, pred_interactions, pred_leaf)) > 1:
+            raise ValueError("choose only one of output_margin, pred_contribs, "
+                             "pred_interactions and pred_leaf")
+        if approx_contribs and not pred_contribs:
+            raise ValueError("approx_contribs=True requires pred_contribs=True")
+        raw = self._raw_predict(X, iteration_range=iteration_range, base_margin=base_margin, **flags)
+        if output_margin or pred_contribs or pred_interactions or pred_leaf:
+            return raw
+        return self._prediction_result(raw, strict_shape)
 
     def apply(
         self, X: Any, iteration_range: tuple[int, int] | None = None
@@ -643,15 +724,7 @@ class _FerrisBoostBase(BaseEstimator):
         `num_class` trees per boosting round). Without `iteration_range`, a model
         trained with early stopping uses its `best_iteration` automatically.
         """
-        check_is_fitted(self, "_Booster")
-        X, _, _ = self._prepare_X(X, reset=False)
-        return self._Booster.predict(
-            np.ascontiguousarray(X, dtype=np.float32),
-            pred_leaf=True,
-            device=self.device if self.device and self.device.startswith("vulkan") else None,
-            iteration_range=self._iteration_range(iteration_range),
-            missing=self.missing,
-        )
+        return self._raw_predict(X, iteration_range=iteration_range, pred_leaf=True)
 
     # ------------------------------------------------------------------ 持久化
     def save_model(self, fname: str | os.PathLike) -> None:
@@ -686,6 +759,8 @@ class _FerrisBoostBase(BaseEstimator):
         state = dict(state)
         # Estimators saved before 0.1.1 use the default depthwise policy.
         state.setdefault("grow_policy", None)
+        state.setdefault("device_quantize", None)
+        state.setdefault("gpu_memory_budget", None)
         raw = state.pop("_booster_json", None)
         self.__dict__.update(state)
         if raw is not None:
@@ -768,16 +843,6 @@ class FerrisBoostRegressor(RegressorMixin, _FerrisBoostBase):
             init_model=init_model,
         )
         return self
-
-    def predict(
-        self,
-        X: Any,
-        *,
-        output_margin: bool = False,
-        iteration_range: tuple[int, int] | None = None,
-        base_margin: Any = None,
-    ) -> np.ndarray:
-        return self._raw_predict(X, output_margin, iteration_range, base_margin)
 
     def score(self, X: Any, y: Any, sample_weight: Any = None) -> float:
         """Return R² for ordinary regression, or negative survival NLL for Cox/AFT.
@@ -929,24 +994,20 @@ class FerrisBoostClassifier(ClassifierMixin, _FerrisBoostBase):
     def _decode(self, index: np.ndarray) -> np.ndarray:
         return self.classes_[np.asarray(index, dtype=np.intp)]
 
-    def predict(
-        self,
-        X: Any,
-        *,
-        output_margin: bool = False,
-        iteration_range: tuple[int, int] | None = None,
-        base_margin: Any = None,
-    ) -> np.ndarray:
-        check_is_fitted(self, "_Booster")
-        raw = self._raw_predict(X, output_margin, iteration_range, base_margin)
-        if output_margin:
-            return raw
-        if raw.ndim == 2:  # multi:softprob
-            return self._decode(np.argmax(raw, axis=1))
-        if self._objective_resolved == "multi:softmax":
-            return self._decode(raw.astype(np.intp))
-        threshold = 0.0 if self._objective_resolved == "binary:logitraw" else 0.5
-        return self._decode((raw > threshold).astype(np.intp))
+    def _prediction_result(self, raw: np.ndarray, strict_shape: bool) -> np.ndarray:
+        # Native strict scores include a singleton axis for binary scores
+        # and softmax class indices. Only softprob has a probability vector.
+        if strict_shape and raw.shape[1] == 1:
+            raw = raw[:, 0]
+        if raw.ndim == 2:
+            index = np.argmax(raw, axis=1)
+        elif self._objective_resolved == "multi:softmax":
+            index = raw.astype(np.intp)
+        else:
+            threshold = 0.0 if self._objective_resolved == "binary:logitraw" else 0.5
+            index = (raw > threshold).astype(np.intp)
+        labels = self._decode(index)
+        return labels[:, None] if strict_shape else labels
 
     def predict_proba(
         self,
@@ -1105,20 +1166,8 @@ class FerrisBoostRanker(_FerrisBoostBase):
         )
         return self
 
-    def predict(
-        self,
-        X: Any,
-        *,
-        output_margin: bool = False,
-        iteration_range: tuple[int, int] | None = None,
-        base_margin: Any = None,
-    ) -> np.ndarray:
-        X, _ = _split_qid(X, None)
-        return self._raw_predict(X, output_margin, iteration_range, base_margin)
-
-    def apply(self, X: Any, iteration_range: tuple[int, int] | None = None) -> np.ndarray:
-        X, _ = _split_qid(X, None)
-        return super().apply(X, iteration_range)
+    def _prediction_features(self, X: Any) -> Any:
+        return _split_qid(X, None)[0]
 
     def _score_metric(self) -> str | CustomMetric:
         """The metric `score` evaluates: the last `eval_metric`, else XGBoost's default."""

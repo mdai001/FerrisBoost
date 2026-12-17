@@ -4,6 +4,8 @@ use super::*;
 
 pub(super) const BINS: u32 = 255;
 const LANES: usize = 256;
+const LARGE_LANES: usize = 2 * LANES;
+pub(super) const LARGE_TILE: usize = 4 * LARGE_LANES;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(super) enum Mode {
@@ -11,6 +13,7 @@ pub(super) enum Mode {
     Shared64,
     Batch,
     Batch2,
+    Batch2Large,
 }
 
 // Keep one dispatch stripe across tile sizes. Each lane loads its
@@ -22,7 +25,7 @@ impl Mode {
     pub(super) fn groups(self, offsets: &[u32]) -> u32 {
         let features = offsets.len() - 1;
         match self {
-            Self::Batch | Self::Batch2 => (features as u32).div_ceil(STRIPE),
+            Self::Batch | Self::Batch2 | Self::Batch2Large => (features as u32).div_ceil(STRIPE),
             _ => offsets[features].div_ceil(BINS),
         }
     }
@@ -32,6 +35,26 @@ impl Mode {
 // This estimate needs only the sampled root count, even for deep trees.
 pub(super) fn dense_root(rows: usize, peak_nodes: usize) -> Option<usize> {
     (rows / peak_nodes.max(1) >= TILE).then_some(rows)
+}
+
+// Avoid the wider groups when even a balanced split would leave fewer
+// than one full tile per parent on average. No additional readback.
+pub(super) fn child_scan_budget(jobs: &[[u32; 7]]) -> Option<usize> {
+    let rows: usize = jobs.iter().map(|job| job[3] as usize / 2).sum();
+    (rows >= LARGE_TILE * jobs.len().max(1)).then_some(rows)
+}
+
+// A wider group halves the number of partial histograms on dense frontiers.
+// Keep the existing geometry for short stripes and sparse frontiers.
+// Count only full row tiles when estimating the available parallel work.
+fn large_grid(features: usize, rows: usize, subgroup: u32, threads: usize) -> bool {
+    let groups = features.div_ceil(STRIPE as usize);
+    let tiles = rows / LARGE_TILE;
+    threads >= LARGE_LANES
+        && subgroup != 0
+        && features >= STRIPE.max(subgroup) as usize
+        && tiles >= 2
+        && tiles.saturating_mul(groups) >= subgroup as usize
 }
 
 fn batch_mode(
@@ -118,9 +141,20 @@ impl Narrow {
             .map_or(Histogram::Portable, Histogram::Narrow)
     }
 
+    pub(super) fn dense_mode(&mut self, gpu: &Gpu, features: usize, rows: usize) -> Mode {
+        if large_grid(features, rows, gpu.subgroup_size, gpu.max_threads)
+            && self.available(gpu, Mode::Batch2Large)
+        {
+            Mode::Batch2Large
+        } else {
+            Mode::Batch2
+        }
+    }
+
     fn available(&mut self, gpu: &Gpu, mode: Mode) -> bool {
         let program = self.programs.entry(mode).or_insert_with(|| {
             let code: &[u8] = match mode {
+                Mode::Batch2Large => include_bytes!("../shaders/batch2_root.spv"),
                 Mode::Batch2 => include_bytes!("../shaders/batch2.spv"),
                 Mode::Batch => include_bytes!("../shaders/batch.spv"),
                 Mode::Planar32 => include_bytes!("../shaders/narrow_planar.spv"),

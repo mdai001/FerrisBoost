@@ -15,18 +15,36 @@ impl Engine {
         self.traversal = None;
         self.traversal_program = None;
     }
+    pub(crate) fn apply_rules(
+        &mut self,
+        tree: &mut [[u32; 6]],
+        masks: &[u32],
+        pred: &mut [f32],
+    ) -> Result<bool> {
+        // Scoring and partition have retired. This mapped pair generation
+        // will be overwritten by begin() before the next tree reads it.
+        if self.external || self.rules.is_none() {
+            return Ok(false);
+        }
+        let Some(output) = self.pairs.clone() else {
+            return Ok(false);
+        };
+        self.traverse(tree, pred, &output, false, masks)
+    }
+
     pub(crate) fn traverse(
         &mut self,
         tree: &mut [[u32; 6]],
         pred: &mut [f32],
         output: &Buffer,
         resident: bool,
+        masks: &[u32],
     ) -> Result<bool> {
         let groups = pred.len().div_ceil(128);
         let Some(dispatch) = dispatch_grid(self.gpu.grid, groups) else {
             return Ok(false);
         };
-        if !self.external
+        if (!self.external && self.rules.is_none())
             || pred.is_empty()
             || u32::try_from(pred.len()).is_err()
             || pred.len() > output.size / 4
@@ -64,7 +82,7 @@ impl Engine {
             let block = &self.blocks[&ids[k]];
             // A mapped cache has the same physical column slots. Odd strides
             // cannot use DMA, but a present slot is still safe to read.
-            if (!resident && !block.local)
+            if (node[3] & 2 != 0 && (node[2] as usize + 8 > masks.len() || resident))
                 || !block
                     .present
                     .get(node[1] as usize)
@@ -80,8 +98,26 @@ impl Engine {
         // upload buffer until the next tree. No additional device allocation.
         let a = &self.blocks[&ids[0]];
         let b = &self.blocks[ids.last().unwrap()];
-        if a.meta.size.saturating_sub(16) / 24 < count {
+        if a.meta
+            .size
+            .saturating_sub(16 + std::mem::size_of_val(masks))
+            / 24
+            < count
+        {
             return Ok(false);
+        }
+        a.meta.write(
+            0,
+            cast_slice(&[
+                pred.len() as u32,
+                a.width as u32,
+                b.width as u32,
+                count as u32,
+            ]),
+        )?;
+        a.meta.write(16, cast_slice(tree.as_flattened()))?;
+        if !masks.is_empty() {
+            a.meta.write(16 + 24 * count, cast_slice(masks))?;
         }
         let bindings = [&a.bins, &b.bins, &a.meta, output];
         if self.traversal.as_ref().is_none_or(|old| {
@@ -91,8 +127,10 @@ impl Engine {
                 let Ok(program) = self.gpu.program(
                     if resident {
                         include_bytes!("../shaders/traverse_resident.spv")
-                    } else {
+                    } else if self.rules.is_some() {
                         include_bytes!("../shaders/traverse.spv")
+                    } else {
+                        include_bytes!("../shaders/traverse_numeric.spv")
                     },
                     "traverse",
                     4,
@@ -121,16 +159,6 @@ impl Engine {
                 rows: pred.len(),
             });
         }
-        a.meta.write(
-            0,
-            cast_slice(&[
-                pred.len() as u32,
-                a.width as u32,
-                b.width as u32,
-                count as u32,
-            ]),
-        )?;
-        a.meta.write(16, cast_slice(tree.as_flattened()))?;
         let cached = self.traversal.as_ref().unwrap();
         self.gpu.submit(&[&cached.command])?;
         if !resident {

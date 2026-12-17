@@ -3,8 +3,8 @@
 //! A margin is an O(rows x outputs) vector, like labels and weights: it lives in
 //! a flat array next to the data and never inside the column-blocked feature
 //! storage. Array inputs carry it as an array; file inputs name the column(s)
-//! holding it, read once as plain f32 columns (a single column per output, so
-//! `multi:softprob` takes `num_class` column names).
+//! holding it (one per output). Ordinary Vulkan file inference decodes them
+//! alongside the projected features and keeps only the current batch.
 //!
 //! The numerics of using it live elsewhere: training starts every row's
 //! prediction from it (`train::TrainConfig::base_margin`), prediction and SHAP
@@ -181,17 +181,25 @@ pub(super) fn read_margin_columns(
     Ok(rows)
 }
 
+/// Only ordinary Vulkan file prediction defers decoding to the feature reader.
+#[derive(Default)]
+pub(super) struct PredictMargin {
+    pub(super) values: Option<Vec<f32>>,
+    pub(super) columns: Vec<String>,
+}
+
 impl PyModel {
-    /// Resolve the `base_margin` argument of a predict call into row-major
-    /// `rows x num_outputs` values. Arrays are checked against the data's row
-    /// count here; file margins are checked against the rows actually read.
     pub(super) fn resolve_predict_margin<'py>(
         &self,
         py: Python<'py>,
         data: &Bound<'py, PyAny>,
-        base_margin: &Bound<'py, PyAny>,
+        base_margin: Option<&Bound<'py, PyAny>>,
         header: bool,
-    ) -> PyResult<Vec<f32>> {
+        stream_files: bool,
+    ) -> PyResult<PredictMargin> {
+        let Some(base_margin) = base_margin.filter(|v| !v.is_none()) else {
+            return Ok(PredictMargin::default());
+        };
         let k = self.inner.num_outputs();
         if let Some(specs) = path_specs_of(data)? {
             let names = margin_column_names(base_margin, k)?;
@@ -212,9 +220,19 @@ impl PyModel {
                     "the base_margin column {clash:?} is also a feature name of the model"
                 )));
             }
-            return py
+            if stream_files {
+                return Ok(PredictMargin {
+                    columns: names,
+                    ..Default::default()
+                });
+            }
+            let values = py
                 .detach(|| read_margin_columns(&resolved, &names, header))
-                .map_err(|e| PyValueError::new_err(format!("{e:#}")));
+                .map_err(|e| PyValueError::new_err(format!("{e:#}")))?;
+            return Ok(PredictMargin {
+                values: Some(values),
+                ..Default::default()
+            });
         }
         let matrix = margin_matrix(py, base_margin, k)?;
         let n_rows = array_input(py, data)?.shape()[0];
@@ -224,7 +242,10 @@ impl PyModel {
                 matrix.shape()[0]
             )));
         }
-        Ok(matrix.as_array().iter().copied().collect())
+        Ok(PredictMargin {
+            values: Some(matrix.as_array().iter().copied().collect()),
+            ..Default::default()
+        })
     }
 }
 

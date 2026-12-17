@@ -20,7 +20,7 @@ pub(crate) struct Stream {
     budget: usize,
     engine: Option<Engine>,
     layout: Option<Layout>,
-    plan: HashMap<usize, Vec<Tile>>,
+    plan: HashMap<usize, (usize, Vec<Tile>)>,
     columns: HashMap<usize, Columns>,
     scratch: Option<Buffer>,
     pack: Option<Program>,
@@ -30,7 +30,7 @@ struct Layout {
     rows: usize,
     max_bins: usize,
     width: usize,
-    counts: Vec<(usize, usize)>,
+    counts: Vec<ColumnPlan>,
     packed: bool,
     stable_columns: bool,
 }
@@ -40,10 +40,91 @@ struct Tile {
     end: usize,
     offsets: Vec<u32>,
 }
+#[derive(PartialEq)]
+struct ColumnPlan {
+    id: usize,
+    count: usize,
+    width: usize,
+}
+
+// Streaming accepts numeric features in width-homogeneous blocks. Their
+// logical offsets are exact bin counts, even for a sampled subset. A stable
+// store also covers unselected physical columns whose widths are unknown.
+fn plan_columns(
+    blocks: &[(usize, &[u32])],
+    physical: Option<usize>,
+    rows: usize,
+    range: usize,
+) -> Option<(Vec<ColumnPlan>, usize, u128)> {
+    let mut counts = Vec::with_capacity(blocks.len());
+    let mut max_bin = 0;
+    let mut row_bytes = 0u128;
+    for &(id, offsets) in blocks {
+        if offsets.first() != Some(&0) || offsets.len() < 2 {
+            return None;
+        }
+        let mut widest = 0;
+        for pair in offsets.windows(2) {
+            let bins = pair[1].checked_sub(pair[0])? as usize;
+            if bins == 0 {
+                return None;
+            }
+            widest = widest.max(bins);
+        }
+        let count = offsets.len() - 1;
+        let width = crate::bins::BinWidth::for_feature(widest, false)?.bytes();
+        let width = if physical.is_some() { 2 } else { width };
+        storage_size(range, count, rows.checked_mul(width)?).ok()?;
+        row_bytes += count as u128 * width as u128;
+        counts.push(ColumnPlan { id, count, width });
+        max_bin = max_bin.max(widest);
+    }
+    if max_bin == 0 {
+        return None;
+    }
+    let physical_bytes = 2 * physical.unwrap_or(0) as u128;
+    Some((counts, max_bin, row_bytes.max(physical_bytes)))
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ColumnState {
+    Empty,
+    Byte,
+    Wide(u16),
+}
+
+impl ColumnState {
+    fn uploaded(width: usize, data: &[u8]) -> Self {
+        // Only a wide scoring bucket consumes maxima. Byte columns still
+        // need a presence marker so a cache hit never repeats the upload.
+        if width == 1 {
+            return Self::Byte;
+        }
+        Self::Wide(
+            data.chunks_exact(2)
+                .map(|b| u16::from_le_bytes([b[0], b[1]]))
+                .max()
+                .unwrap(),
+        )
+    }
+
+    fn dense(self, bins: u32) -> bool {
+        matches!(self, Self::Wide(max) if u32::from(max) < bins)
+    }
+}
+
+fn column_slot(stable: bool, logical: usize, physical: usize) -> usize {
+    if stable {
+        physical
+    } else {
+        logical
+    }
+}
+
 struct Columns {
     data: Buffer,
     // Only immutable physical columns keep their identity across trees.
-    maxima: Vec<Option<u32>>,
+    state: Vec<ColumnState>,
     stable: bool,
     width: usize,
 }
@@ -68,17 +149,17 @@ impl Columns {
             "invalid streaming selection"
         );
         if !self.stable {
-            self.maxima.fill(None)
+            self.state.fill(ColumnState::Empty)
         }
         let mut missing = Vec::new();
         for i in 0..count {
             let physical = level.selected.map_or(i, |slots| slots[i]);
-            let slot = if self.stable { physical } else { i };
+            let slot = column_slot(self.stable, i, physical);
             ensure!(
-                physical < bytes.len() / stride && slot < self.maxima.len(),
+                physical < bytes.len() / stride && slot < self.state.len(),
                 "stream column index out of range"
             );
-            if self.maxima[slot].is_none() {
+            if self.state[slot] == ColumnState::Empty {
                 missing.push((slot, physical));
             }
         }
@@ -125,16 +206,7 @@ impl Columns {
                 } else {
                     self.data.write(slot * stride, col)?;
                 }
-                self.maxima[slot] = Some(if level.width == 1 {
-                    u32::from(*col.iter().max().unwrap())
-                } else {
-                    u32::from(
-                        col.chunks_exact(2)
-                            .map(|b| u16::from_le_bytes([b[0], b[1]]))
-                            .max()
-                            .unwrap(),
-                    )
-                });
+                self.state[slot] = ColumnState::uploaded(level.width, col);
             }
             if let Some(mut command) = cmd {
                 command.barrier();
@@ -169,33 +241,29 @@ impl Stream {
         pairs: &[GradPairFixed],
         blocks: &[(usize, &[u32])],
         columns: Option<usize>,
+        device: Option<(&Buffer, usize)>,
     ) -> Result<bool> {
-        let rows = pairs.len();
-        if !(2..=10).contains(&self.depth) || rows == 0 || !self.gpu.fp64 || blocks.is_empty() {
-            return Ok(false);
-        }
-        let peak = 1usize << (self.depth - 1);
-        let max_bin = blocks
-            .iter()
-            .flat_map(|(_, o)| o.windows(2))
-            .map(|w| w[1].saturating_sub(w[0]) as usize)
-            .max()
-            .unwrap_or(0);
-        if max_bin == 0 {
-            return Ok(false);
-        }
-        let counts: Vec<_> = blocks
-            .iter()
-            .map(|&(id, o)| (id, o.len().saturating_sub(1)))
-            .collect();
-        if counts
-            .iter()
-            .any(|&(_, n)| n == 0 || storage(&self.gpu, n, 2 * rows).is_err())
+        let rows = device.map_or(pairs.len(), |(_, rows)| rows);
+        let begin = |engine: &mut Engine| match device {
+            Some((buffer, rows)) => engine.begin_buffer(buffer, rows, None),
+            None => engine.begin(pairs),
+        };
+        if !(2..=crate::types::MAX_DEPTH_LIMIT as usize).contains(&self.depth)
+            || rows == 0
+            || !self.gpu.fp64
+            || blocks.is_empty()
+            // Byte columns can fit even when the shared fixed pairs do not.
+            || storage(&self.gpu, rows, 16).is_err()
         {
             return Ok(false);
         }
-        let features: usize = counts.iter().map(|x| x.1).sum();
-        let max_columns = counts.iter().map(|x| x.1).max().unwrap();
+        let peak = 1usize << (self.depth - 1);
+        let Some((counts, max_bin, row_bytes)) =
+            plan_columns(blocks, columns, rows, self.gpu.max_range)
+        else {
+            return Ok(false);
+        };
+        let max_columns = counts.iter().map(|block| block.count).max().unwrap();
         // Price a complete generation, including the physical column store,
         // not just one tile. Prefer uncompressed parents when they fit. For
         // each tile count pick the smallest capacity that achieves it.
@@ -207,6 +275,17 @@ impl Stream {
             super::super::enabled("FB_VULKAN_MARKS", false),
         );
         let range = self.gpu.max_range.min(u32::MAX as usize);
+        // A deep frontier can exhaust the winner or row buffers even
+        // when very low bin counts make the histogram itself small.
+        if peak > 128
+            && (self.gpu.grid.iter().any(|&limit| peak > limit as usize)
+                || rows.div_ceil(TILE) > self.gpu.grid[0] as usize
+                || 8 * rows + 4 * peak > range
+                || HEADER + INDIRECT + rows * 4 + peak * 32 > range
+                || partition_bytes > range)
+        {
+            return Ok(false);
+        }
         let bin_limit = (range / (peak * 16)).min(self.gpu.grid[0] as usize * 64);
         let limit = (bin_limit / max_bin)
             .min(512)
@@ -214,10 +293,18 @@ impl Stream {
             .min(self.gpu.grid[1] as usize);
         let mut best = None;
         for width in 1..=limit {
-            let tiles: usize = counts.iter().map(|(_, n)| n.div_ceil(width)).sum();
+            let tiles: usize = counts.iter().map(|block| block.count.div_ceil(width)).sum();
             // Each tile retains at least three private buffers plus one
             // physical column store per block. Shared buffers also need slots.
             if tiles.saturating_mul(3).saturating_add(blocks.len()) >= self.gpu.allocation_limit() {
+                continue;
+            }
+            // Layout, metadata, winners and parent per tile. Dense
+            // rotation needs at most one extra parent per physical store.
+            if peak > 128
+                && ((width + 1) * 64 * peak > range
+                    || 4 * tiles + 2 * blocks.len() + 6 > self.gpu.allocation_limit())
+            {
                 continue;
             }
             let max_bins = width * max_bin;
@@ -225,7 +312,8 @@ impl Stream {
             // Every row can contribute at most one nonzero per feature
             // across all disjoint nodes at a given depth.
             let compact = 1 + dense.div_ceil(64) + dense.min(rows * width);
-            let fixed = rows as u128 * (24 + 2 * columns.unwrap_or(features).max(features) as u128)
+            let fixed = rows as u128 * (24 + row_bytes)
+                + (if peak > 128 { 8 * peak } else { 0 }) as u128
                 + (peak * 16 * max_bins) as u128
                 + tiles as u128
                     * (HEADER
@@ -272,7 +360,7 @@ impl Stream {
             self.scratch = None;
             self.pack = None;
             let mut engine = Engine::new(self.gpu.clone(), self.depth, 0)?;
-            engine.begin(pairs)?;
+            begin(&mut engine)?;
             self.scratch = Some(self.gpu.buffer(peak * max_bins * 16, true, false)?);
             if packed {
                 self.pack = Some(self.gpu.program(
@@ -287,14 +375,12 @@ impl Stream {
                 eprintln!("vk_profile stream_tiles={tiles} tile_columns={width} packed={packed} budget_estimate={estimate} budget={} range={range}",self.budget);
             }
         } else {
-            self.engine
-                .as_mut()
-                .context("missing stream engine")?
-                .begin(pairs)?;
+            begin(self.engine.as_mut().context("missing stream engine")?)?;
         }
         self.plan.clear();
         let mut key = 0;
-        for &(id, offsets) in blocks {
+        let layout = self.layout.as_ref().context("missing stream layout")?;
+        for (&(_, offsets), block) in blocks.iter().zip(&layout.counts) {
             let mut tiles = Vec::new();
             for start in (0..offsets.len() - 1).step_by(width) {
                 let end = (start + width).min(offsets.len() - 1);
@@ -310,13 +396,13 @@ impl Stream {
                 });
                 key += 1;
             }
-            self.plan.insert(id, tiles);
+            self.plan.insert(block.id, (block.width, tiles));
         }
         Ok(true)
     }
     pub(crate) fn run(&mut self, level: Level<'_>) -> Result<Vec<[u8; 64]>> {
         let id = level.id;
-        let tiles = self.plan.get(&id).context("missing stream block")?;
+        let (planned_width, tiles) = self.plan.get(&id).context("missing stream block")?;
         let layout = self.layout.as_ref().context("missing stream layout")?;
         let engine = self.engine.as_mut().context("missing stream engine")?;
         let gpu = &self.gpu;
@@ -341,7 +427,10 @@ impl Stream {
         let source = validate_rows(arena, &level, parents)?;
         if level.depth == 0 {
             arena.active = Some(level.rows.len());
-            ensure!(matches!(level.width, 1 | 2), "invalid stream width");
+            ensure!(
+                matches!(level.width, 1 | 2) && level.width <= *planned_width,
+                "invalid or unbudgeted stream width"
+            );
             let stride = layout.rows * level.width;
             let stable = layout.stable_columns
                 && level
@@ -358,8 +447,10 @@ impl Stream {
                 // Preserve the logical slot stride and pad only the descriptor.
                 let bytes = storage(gpu, n, stride)?;
                 let data = if local {
-                    gpu.buffer(bytes, true, false)
-                        .or_else(|_| gpu.mapped_bins(bytes))?
+                    match optional_allocation(gpu.buffer(bytes, true, false))? {
+                        Some(data) => data,
+                        None => gpu.mapped_bins(bytes)?,
+                    }
                 } else {
                     gpu.mapped_bins(bytes)?
                 };
@@ -367,7 +458,7 @@ impl Stream {
                     id,
                     Columns {
                         data,
-                        maxima: vec![None; n],
+                        state: vec![ColumnState::Empty; n],
                         stable,
                         width: level.width,
                     },
@@ -375,7 +466,7 @@ impl Stream {
             }
             let store = self.columns.get_mut(&id).unwrap();
             ensure!(
-                store.stable == stable && store.maxima.len() == n,
+                store.stable == stable && store.state.len() == n,
                 "stream cache geometry changed"
             );
             store.upload(gpu, &level, layout.rows, &mut engine.stats)?;
@@ -383,7 +474,7 @@ impl Stream {
             // can cover one end of the rotating bank on prior levels.
             // Never alias the last generation of parents: for even final
             // parity it is the left end, for odd parity the right end.
-            let reuse_edge = layout.counts[0].0 == id;
+            let reuse_edge = layout.counts[0].id == id;
             let final_parity = (self.depth - 1) & 1;
             let mut previous = None;
             for tile in tiles {
@@ -442,22 +533,17 @@ impl Stream {
                 block.offsets.clone_from(&tile.offsets);
                 block.layout.write(0, cast_slice(&tile.offsets))?;
                 let slots: Vec<_> = (tile.start..tile.end)
-                    .map(|i| {
-                        if stable {
-                            level.selected.map_or(i, |s| s[i]) as u32
-                        } else {
-                            i as u32
-                        }
-                    })
+                    .map(|i| column_slot(stable, i, level.selected.map_or(i, |s| s[i])) as u32)
                     .collect();
                 block
                     .layout
                     .write(tile.offsets.len() * 4, cast_slice(&slots))?;
                 block.bucket = Bucket::root(&tile.offsets);
                 if let Some(Bucket::Wide { dense, .. }) = &mut block.bucket {
-                    *dense = slots.iter().zip(tile.offsets.windows(2)).all(|(&col, o)| {
-                        store.maxima[col as usize].is_some_and(|m| m < o[1] - o[0])
-                    });
+                    *dense = slots
+                        .iter()
+                        .zip(tile.offsets.windows(2))
+                        .all(|(&col, o)| store.state[col as usize].dense(o[1] - o[0]));
                 }
             }
         }
@@ -483,7 +569,7 @@ impl Stream {
                 block.meta.write(24, cast_slice(&[1u32]))?;
             }
             let dense = matches!(block.bucket, Some(Bucket::Wide { dense: true, .. }));
-            let variant = engine.programs.scoring.stream_variant(gpu, dense);
+            let variant = engine.programs.scoring.stream_variant(gpu, dense)?;
             if final_level
                 && matches!(
                     variant,
@@ -575,7 +661,7 @@ impl Stream {
             let tile = self
                 .plan
                 .get(&(job[0] as usize))
-                .and_then(|tiles| tiles.iter().find(|t| t.start <= feature && feature < t.end))
+                .and_then(|(_, tiles)| tiles.iter().find(|t| t.start <= feature && feature < t.end))
                 .context("partition outside stream plan")?;
             local[0] = u32::try_from(tile.key)?;
             local[1] = u32::try_from(feature - tile.start)?;
@@ -588,6 +674,45 @@ impl Stream {
                 .partition(depth, &remap, &[])?,
         ))
     }
+}
+
+#[test]
+fn stream_column_budget_tracks_each_block_and_physical_reservation() {
+    let blocks: &[(usize, &[u32])] = &[(7, &[0, 255, 256]), (3, &[0, 256])];
+    let (plan, widest, bytes) = plan_columns(blocks, None, 5, 12).unwrap();
+    assert_eq!((widest, bytes), (256, 4));
+    assert_eq!((plan[0].id, plan[0].count, plan[0].width), (7, 2, 1));
+    assert_eq!((plan[1].id, plan[1].count, plan[1].width), (3, 1, 2));
+    // Both ten-byte stores need a complete final word.
+    assert!(plan_columns(blocks, None, 5, 11).is_none());
+    assert!(plan_columns(blocks, Some(9), 5, 12).is_none());
+    let (stable, _, bytes) = plan_columns(blocks, Some(9), 5, 128).unwrap();
+    assert_eq!(bytes, 18);
+    assert!(stable.iter().all(|p| p.width == 2));
+    assert_eq!(plan_columns(blocks, Some(1), 5, 128).unwrap().2, 6);
+}
+
+#[test]
+fn stream_unknown_shapes_do_not_get_a_byte_budget() {
+    for offsets in [&[][..], &[0], &[1, 2], &[0, 0, 1], &[0, 2, 1], &[0, 65536]] {
+        assert!(plan_columns(&[(0, offsets)], None, 1, 128).is_none());
+    }
+    assert!(plan_columns(&[(0, &[0, 256])], None, usize::MAX, usize::MAX).is_none());
+}
+
+#[test]
+fn stream_presence_and_density_follow_physical_slots() {
+    let mut state = [ColumnState::Empty; 3];
+    state[column_slot(true, 0, 2)] = ColumnState::uploaded(2, &[255, 0, 0, 1]);
+    state[column_slot(true, 1, 0)] = ColumnState::uploaded(2, &[255, 255]);
+    let reused = state[column_slot(true, 1, 2)];
+    assert!(reused.dense(257));
+    assert!(!reused.dense(256));
+    assert!(!state[column_slot(true, 0, 0)].dense(65535));
+    assert!(state[column_slot(false, 1, 2)] == ColumnState::Empty);
+    let byte = ColumnState::uploaded(1, &[1, 255]);
+    assert!(byte == ColumnState::Byte);
+    assert!(!byte.dense(257));
 }
 
 #[test]

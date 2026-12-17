@@ -56,6 +56,8 @@ pub mod train;
 #[path = "model/tree.rs"]
 pub mod tree;
 pub mod types;
+#[cfg(feature = "vulkan")]
+pub mod vulkan;
 // Private, compile-only NVTX probes; normal builds have no NVTX dependency.
 #[allow(unexpected_cfgs)]
 mod diagnostic;

@@ -1,6 +1,7 @@
 """Assemble the Vulkan histogram variants and compile them with Naga 31."""
 import argparse
 from pathlib import Path
+from string import Template
 import subprocess
 
 SHADERS = Path(__file__).resolve().parents[1] / "src/backend/vulkan/shaders"
@@ -18,6 +19,9 @@ def inject(text, marker, replacement):
 
 
 def variants():
+    special = source("special")
+    yield "special", special
+    yield "special_short", special.replace("const ITEMS = 4u;", "const ITEMS = 1u;")
     # Share the reduction and bitmap code with ordinary quantization.
     quantize = source("quantize")
     arrays = quantize.split("// @quantize_arrays")[1].split("// @quantize_convert")[0]
@@ -39,7 +43,14 @@ def variants():
 
     yield "sample_resident", source("sigmoid") + packed.replace(
         load, "bits = resident_pair(row)")
-    traverse = source("traverse")
+    # Numeric fits visit every row after each tree. Keep their original
+    # route, including the resident update, free of category mask lookups.
+    before, routes = source("traverse").split("// @category_route")
+    _, after = routes.split("// @route_end")
+    traverse = before + (
+        "let left = select(bin < metadata[base + 2u], metadata[base + 3u] != 0u, bin == missing);"
+    ) + after
+    yield "traverse_numeric", traverse
     write = "delta[row] = slot;"
     if traverse.count(write) != 1:
         raise ValueError("unexpected traversal output")
@@ -68,8 +79,14 @@ def variants():
     text = inject(header, "global", source("atomic64"))
     text += "struct Sample" + sample + source("merge64")
     batch = inject(batch, "planes", planes)
-    for name, columns in (("batch", 4), ("batch2", 2)):
-        yield name, text + inject(batch, "columns", f"const COLUMNS = {columns}u;")
+    for name, columns, lanes in (("batch", 4, 256), ("batch2", 2, 256), ("batch2_root", 2, 512)):
+        # Emit literal dimensions so the original 256-lane programs stay byte-identical.
+        shader = inject(batch, "columns", f"const COLUMNS = {columns}u;")
+        # Larger tiles have more inactive lanes on uneven child frontiers.
+        guard = "if all(pair == vec4<u32>(0u)) { return; }" if lanes == 512 else ""
+        shader = inject(shader, "skip_zero", guard)
+        yield name, text + Template(shader).substitute(
+            lanes=lanes, two=2 * lanes, three=3 * lanes, tile=4 * lanes)
     wide = inject(source("wide_batch"), "planes", planes)
     for lanes, samples in ((256, 4), (512, 8), (1024, 8)):
         # Keep the fixed pairs live across the stripe. No dynamic array of
@@ -111,7 +128,7 @@ def main():
     for name, text in variants():
         wgsl = args.destination / (name + ".wgsl")
         wgsl.write_text(text, encoding="utf-8")
-        if name in ("batch", "batch2", "wide_batch256", "wide_batch512", "wide_batch1024"):
+        if name in ("batch", "batch2", "batch2_root", "wide_batch256", "wide_batch512", "wide_batch1024"):
             manifest = Path(__file__).with_name("vulkan_batch") / "Cargo.toml"
             subprocess.run(["cargo", "run", "--locked", "--manifest-path", str(manifest),
                             "--target-dir", str(args.destination / "compiler"),

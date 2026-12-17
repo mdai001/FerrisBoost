@@ -1,14 +1,35 @@
 //! Numeric Vulkan levels. A block owns both histogram generations and its
-//! recorded commands. Only gradient pairs and the partition arena span blocks.
+//! recorded commands. Blocks share gradient pairs, the partition arena and
+//! temporary upload buffers within a deferred root batch.
 
 mod narrow;
 mod schedule;
 mod score;
+pub(super) mod special;
+
+/// Count the entire physical cache since column sampling can grow it across trees.
+pub(super) fn rule_allocations_fit(blocks: usize, limit: usize) -> bool {
+    // Bins, layout, metadata, two histogram generations and winners.
+    const PER_BLOCK: usize = 6;
+    // Pairs, rows, counts, scratch, rules, two staging slots plus a
+    // replacement, and the bounded Basic buffers retained across trees.
+    const SHARED: usize = 5 + 3 + 12;
+    blocks != 0 && blocks <= limit.saturating_sub(SHARED) / PER_BLOCK
+}
+
+#[test]
+fn rule_allocation_limit_includes_unsampled_blocks() {
+    assert!(rule_allocations_fit(3, 38));
+    assert!(!rule_allocations_fit(4, 38));
+    assert!(!rule_allocations_fit(3, 37));
+    assert!(!rule_allocations_fit(1, 0));
+    assert!(!rule_allocations_fit(usize::MAX, usize::MAX));
+}
 #[path = "stream.rs"]
 pub(crate) mod stream;
 mod traverse;
 
-use super::gpu::{Buffer, Command, Gpu, Program};
+use super::gpu::{optional_allocation, Buffer, Command, Gpu, Program};
 use crate::types::GradPairFixed;
 use anyhow::{ensure, Context, Result};
 use bytemuck::{cast_slice, cast_slice_mut};
@@ -48,10 +69,12 @@ pub(crate) struct Level<'a> {
 pub(crate) struct Engine {
     gpu: Arc<Gpu>,
     programs: Programs,
+    rules: Option<special::Special>,
     scheduler: schedule::Scheduler,
     frontier: [usize; 2],
     max_depth: usize,
     blocks: HashMap<usize, Block>,
+    staging: [Option<Buffer>; 2],
     traversal: Option<traverse::Traversal>,
     traversal_program: Option<Program>,
     arena: Option<Arena>,
@@ -168,9 +191,11 @@ impl Arena {
         Ok(Self {
             rows: gpu.buffer(size, true, false)?,
             counts: gpu.buffer(capacity * 4, false, true)?,
-            partition: (scratch > 0)
-                .then(|| gpu.buffer(scratch, true, false).ok())
-                .flatten(),
+            partition: if scratch > 0 && scratch <= gpu.max_range {
+                optional_allocation(gpu.buffer(scratch, true, false))?
+            } else {
+                None
+            },
             copies: HashMap::new(),
             capacity,
             nrows,
@@ -256,11 +281,13 @@ impl Engine {
         }
         Ok(Self {
             programs: Programs::new(&gpu)?,
+            rules: None,
             scheduler: schedule::Scheduler::default(),
             gpu,
             frontier,
             max_depth,
             blocks: HashMap::new(),
+            staging: [None, None],
             traversal: None,
             traversal_program: None,
             arena: None,
@@ -279,6 +306,7 @@ impl Engine {
     }
 
     fn ensure_arena(&mut self, nrows: usize) -> Result<()> {
+        self.staging = [None, None];
         ensure!(nrows > 0, "empty Vulkan gradient buffer");
         storage(&self.gpu, nrows, 16)?;
         if self.arena.as_ref().is_some_and(|a| a.nrows != nrows) {
@@ -306,7 +334,7 @@ impl Engine {
             if rebind {
                 block.commands.clear();
                 block.stripes.clear();
-                block.partitions = [None, None, None];
+                block.partitions = Default::default();
             }
         }
         if rebind {
@@ -354,7 +382,22 @@ impl Engine {
         (depth <= latest && latest - depth <= 1).then(|| (&arena.rows, arena.offset(depth)))
     }
 
+    pub(super) fn prepare_rules(&mut self, bytes: usize, width: usize) -> Result<()> {
+        if self.rules.is_none() {
+            self.rules = Some(special::Special::new(&self.gpu, bytes, width)?);
+        }
+        Ok(())
+    }
     pub(crate) fn run(&mut self, level: Level<'_>, defer: bool) -> Result<Vec<[u8; 64]>> {
+        self.run_inner(level, defer, None)
+    }
+
+    pub(super) fn run_inner(
+        &mut self,
+        level: Level<'_>,
+        defer: bool,
+        rules: Option<&crate::hist::SplitRules<'_>>,
+    ) -> Result<Vec<[u8; 64]>> {
         let pairs = self
             .pairs
             .as_ref()
@@ -396,17 +439,77 @@ impl Engine {
             if previous.is_none_or(|b| !b.fits(&shape)) {
                 // Retire commands and allocations before requesting their replacements.
                 self.traversal = None;
+                self.staging = [None, None];
                 self.blocks.remove(&id);
                 self.blocks.insert(id, Block::new(&self.gpu, &shape)?);
             }
             let block = self.blocks.get_mut(&id).unwrap();
-            block.bucket =
-                if self.frontier[0].max(self.frontier[1]) >= 8 && self.gpu.score_threads >= 128 {
-                    Bucket::root(level.offsets)
+            block.bucket = if rules.is_none()
+                && self.frontier[0].max(self.frontier[1]) >= 8
+                && self.gpu.score_threads >= 128
+            {
+                Bucket::root(level.offsets)
+            } else {
+                None
+            };
+            if block.width != level.width {
+                block.present.fill(false);
+                block.max_code.fill(None);
+            }
+            if rules.is_some() {
+                // No portable scorer or missing-value prepass is needed.
+                block.upload(
+                    &self.gpu,
+                    &level,
+                    &shape,
+                    &mut self.stats,
+                    &mut [None, None],
+                )?;
+            } else {
+                // Only complete cached byte columns can bypass missing-direction
+                // scoring. Keep calibration unchanged for single-group blocks.
+                let paired = self.gpu.score_threads >= 128
+                    && level.width == 1
+                    && shape.cache.is_some()
+                    && level.offsets.len() > 513
+                    && level.offsets.windows(2).any(|w| w[1] - w[0] > 128);
+                let scoring = &mut self.programs.scoring;
+                let parallel =
+                    shape.local && (scoring.cold() || (paired && block.max_code.contains(&None)));
+                // Byte maxima and uploads read the same immutable source. The
+                // wide-column check inside upload retains its own maxima.
+                let mut maxima = if paired {
+                    std::mem::take(&mut block.max_code)
                 } else {
-                    None
+                    Vec::new()
                 };
-            block.upload(&self.gpu, &level, &shape, &mut self.stats)?;
+                let mut load = || {
+                    let dense = paired && complete_bytes(&level, shape.stride, &mut maxima);
+                    scoring.resident_variant(&self.gpu, dense)
+                };
+                let mut upload = || {
+                    block.upload(
+                        &self.gpu,
+                        &level,
+                        &shape,
+                        &mut self.stats,
+                        &mut self.staging,
+                    )
+                };
+                let (copied, program) = if parallel {
+                    rayon::join(upload, load)
+                } else {
+                    (upload(), load())
+                };
+                if paired {
+                    block.max_code = maxima;
+                }
+                if !defer || copied.is_err() || program.is_err() {
+                    self.staging = [None, None];
+                }
+                copied?;
+                block.base_variant = program?;
+            }
             let root_rows = level.nodes[0][1] as usize;
             let peak_nodes = self.frontier[0].max(self.frontier[1]);
             block.narrow_rows = narrow::dense_root(root_rows, peak_nodes);
@@ -427,14 +530,42 @@ impl Engine {
             }
         }
         let block = self.blocks.get_mut(&id).unwrap();
-        let hist = self.programs.histogram(&self.gpu, block, false)?;
+        let mut hist = self.programs.histogram(&self.gpu, block, false)?;
+        // The chained frontier chooses independently before recording its tile size.
+        if level.depth == 0 && block.local && hist == Histogram::Narrow(narrow::Mode::Batch2) {
+            hist = Histogram::Narrow(self.programs.narrow.dense_mode(
+                &self.gpu,
+                block.offsets.len() - 1,
+                level.nodes[0][1] as usize,
+            ));
+        }
         let terminal = self.external && level.depth + 1 == self.max_depth;
         block.metadata(&self.gpu, arena.nrows, &level, source, hist, terminal)?;
+        if let Some(spec) = rules {
+            let bindings = block.bindings(pairs, arena, parity);
+            let mut cmd = self.gpu.command()?;
+            self.programs.record_histogram(&mut cmd, &bindings, hist)?;
+            let out = self
+                .rules
+                .as_ref()
+                .context("missing Vulkan rule programs")?
+                .run(&self.gpu, &mut cmd, &bindings, &level, spec)?;
+            block.completed = Some(State {
+                depth: level.depth,
+                count,
+                source,
+            });
+            self.stats.levels += 1;
+            return Ok(out);
+        }
         let bucket = block.bucket.and_then(|b| b.frontier(count));
-        let (variant, tune) = self.programs.scoring.select(bucket);
+        let (variant, tune) = self.programs.scoring.select(block.base_variant, bucket);
         if terminal
             && block.cache.is_some()
-            && matches!(variant, Variant::Dense128 | Variant::Dense256)
+            && matches!(
+                variant,
+                Variant::Paired128 | Variant::Dense128 | Variant::Dense256
+            )
         {
             let derived = level.nodes.iter().filter(|n| n[2] != u32::MAX).count();
             self.stats.skipped_hist_bytes +=
@@ -486,6 +617,8 @@ impl Engine {
     }
 
     pub(crate) fn finish(&mut self, blocks: &[usize], count: usize) -> Result<Vec<Vec<[u8; 64]>>> {
+        // Return upload capacity before the scheduler computes queue headroom.
+        self.staging = [None, None];
         let commands = Vec::with_capacity(blocks.len());
         let mut seen = std::collections::HashSet::with_capacity(blocks.len());
         for id in blocks {
@@ -590,10 +723,22 @@ impl Engine {
         // Build all optional commands before publishing any pending block.
         // Tail writes leave both the root rows and partition tables intact.
         let mut prepared = Vec::with_capacity(blocks.len());
+        // Child counts stay on the GPU. The smaller siblings can cover at
+        // most half the rows in the parents that actually split.
+        let scan_budget = narrow::child_scan_budget(jobs);
         let mut skipped = 0;
         for &(id, offsets) in blocks {
             let b = self.blocks.get_mut(&id).unwrap();
             let mut hist = self.programs.histogram(&self.gpu, b, false)?;
+            if b.local && hist == Histogram::Narrow(narrow::Mode::Batch2) {
+                if let Some(rows) = scan_budget {
+                    hist = Histogram::Narrow(self.programs.narrow.dense_mode(
+                        &self.gpu,
+                        offsets.len() - 1,
+                        rows,
+                    ));
+                }
+            }
             input[tail_words - 1] = hist.groups(offsets);
             // The fourth job word is private to frontier preparation.
             // Each column block may use a different row tile.
@@ -624,8 +769,10 @@ impl Engine {
                                 )
                                 .ok()
                         }) {
-                            b.prepare[slot] =
-                                record(p, &[&b.meta, &arena.rows, &b.hist[parity]]).ok();
+                            b.prepare[slot] = optional_allocation(record(
+                                p,
+                                &[&b.meta, &arena.rows, &b.hist[parity]],
+                            ))?;
                         }
                     }
                     if b.prepare[slot].is_some() {
@@ -635,10 +782,11 @@ impl Engine {
             }
             // A failed optional fuse must not disable ordinary preparation.
             if !matches!(hist, Histogram::PreparedNarrow(_)) && b.prepare[0].is_none() {
-                let Ok(cmd) = record(
+                let Some(cmd) = optional_allocation(record(
                     self.programs.prepare.as_ref().unwrap(),
                     &[&b.meta, &arena.rows],
-                ) else {
+                ))?
+                else {
                     self.programs.try_prepare = false;
                     self.programs.prepare = None;
                     return Ok(false);
@@ -648,8 +796,13 @@ impl Engine {
             let (variant, tune) = self
                 .programs
                 .scoring
-                .select(b.bucket.and_then(|x| x.frontier(count)));
-            if terminal && matches!(variant, Variant::Dense128 | Variant::Dense256) {
+                .select(b.base_variant, b.bucket.and_then(|x| x.frontier(count)));
+            if terminal
+                && matches!(
+                    variant,
+                    Variant::Paired128 | Variant::Dense128 | Variant::Dense256
+                )
+            {
                 skipped += n * offsets.last().copied().unwrap_or(0) as usize * 16;
             }
             let key = (parity, hist, variant);
@@ -730,7 +883,13 @@ impl Engine {
         let mut owners = Vec::<(usize, Vec<[u32; 8]>)>::new();
         let mut indices = HashMap::new();
         let mut last = 0;
-        for (slot, &[id, feature, start, len, cut, missing, _]) in jobs.iter().enumerate() {
+        for (slot, &[id, feature, start, len, cut, missing, category]) in jobs.iter().enumerate() {
+            // Chained numeric scoring uses the same word for a parent id.
+            let category = if category & (1 << 31) != 0 {
+                category & 0x7fff_ffff
+            } else {
+                0
+            };
             let id = id as usize;
             let block = self
                 .blocks
@@ -742,6 +901,8 @@ impl Engine {
                 state.depth == depth
                     && (depth == 0 || state.source != 0)
                     && (feature as usize) < block.offsets.len() - 1
+                    && (category == 0
+                        || (self.rules.is_some() && category as usize <= state.count))
                     && start as usize >= last
                     && end <= active,
                 "invalid Vulkan partition job"
@@ -753,7 +914,7 @@ impl Engine {
             });
             owners[index]
                 .1
-                .push([feature, start, len, cut, missing, slot as u32, 0, 0]);
+                .push([feature, start, len, cut, missing, slot as u32, category, 0]);
         }
 
         let mut routes = Vec::with_capacity(owners.len());
@@ -765,7 +926,12 @@ impl Engine {
                 "too many partition jobs"
             );
             let scratch = arena.partition.as_ref().unwrap_or(&block.winners);
-            let tiled = arena.tile_eligible(&self.gpu) && arena.max_tiles() <= scratch.size / 4;
+            // A categorical job reads its winning mask from binding 6, so
+            // the segmented variant cannot reuse that binding for tile counts.
+            let categorical = table.iter().any(|job| job[6] != 0);
+            let tiled = !categorical
+                && arena.tile_eligible(&self.gpu)
+                && arena.max_tiles() <= scratch.size / 4;
             let marked = tiled
                 && self.programs.marks.is_some()
                 && arena.max_tiles() <= scratch.size / MARK_BYTES;
@@ -778,7 +944,13 @@ impl Engine {
                     .iter()
                     .all(|j| j[2] > 0 && (j[2] as usize).div_ceil(PART_TILE) <= MAX_FOLDED_TILES)
                 && self.programs.prepare_fold(&self.gpu);
-            let variant = if folded { 2 } else { usize::from(marked) };
+            let variant = if categorical {
+                3
+            } else if folded {
+                2
+            } else {
+                usize::from(marked)
+            };
             if block.partitions[variant].is_none() {
                 let mut bindings = block.bindings(pairs, arena, 0);
                 if tiled {
@@ -933,14 +1105,25 @@ impl Shape {
             stride,
             columns,
             offsets: storage(gpu, words, 4)?,
-            meta: storage(gpu, HEADER + peak * 32 + rows * 4 + INDIRECT, 1)?,
+            meta: storage(
+                gpu,
+                usize::try_from(crate::train::resident_metadata_bytes(
+                    rows as u128,
+                    peak as u128,
+                ))?,
+                1,
+            )?,
             hist: [
                 storage(gpu, total, frontier[0] * 16)?,
                 storage(gpu, total, frontier[1] * 16)?,
             ],
             winners: storage(gpu, peak, (capacity.min(512) + 1) * 64)?,
             cache: level.cache_shape,
-            local: level.cache_shape.is_some() && !gpu.mapped_columns && stride % 4 == 0,
+            // A compact byte block has no stable feature IDs, but its
+            // contiguous columns can still live on the GPU for this tree.
+            local: (level.cache_shape.is_some() || (width == 1 && level.selected.is_none()))
+                && !gpu.mapped_columns
+                && stride % 4 == 0,
         })
     }
 }
@@ -964,6 +1147,34 @@ fn prepare_slot(parity: usize, hist: Histogram) -> usize {
     }
 }
 
+// Physical slots are immutable for the lifetime of the resident cache.
+// Compute their maxima only on demand. Recheck the selected logical widths
+// every tree, including after permutations and when a slot is sampled again.
+fn complete_bytes(level: &Level<'_>, stride: usize, maxima: &mut [Option<u16>]) -> bool {
+    use rayon::prelude::*;
+    let data = level.data.unwrap();
+    let slots = (0..level.offsets.len() - 1).map(|i| level.selected.map_or(i, |s| s[i]));
+    let missing: Vec<_> = slots
+        .clone()
+        .filter(|&slot| maxima[slot].is_none())
+        .collect();
+    if !missing.is_empty() {
+        let values: Vec<_> = missing
+            .par_iter()
+            .map(|&slot| {
+                let column = &data[slot * stride..(slot + 1) * stride];
+                u16::from(*column.iter().max().unwrap())
+            })
+            .collect();
+        for (slot, value) in missing.into_iter().zip(values) {
+            maxima[slot] = Some(value);
+        }
+    }
+    slots
+        .zip(level.offsets.windows(2))
+        .all(|(slot, w)| u32::from(maxima[slot].unwrap()) < w[1] - w[0])
+}
+
 struct Block {
     bins: Buffer,
     layout: Buffer,
@@ -978,12 +1189,13 @@ struct Block {
     present: Vec<bool>,
     max_code: Vec<Option<u16>>,
     bucket: Option<Bucket>,
+    base_variant: Variant,
     local: bool,
     commands: HashMap<Key, Command>,
     stripes: HashMap<(Key, usize), schedule::Stripe>,
     misses: usize,
     prepare: [Option<Command>; 3],
-    partitions: [Option<Command>; 3],
+    partitions: [Option<Command>; 4],
     pending: Option<(Key, State, Option<Bucket>)>,
     completed: Option<State>,
 }
@@ -998,7 +1210,7 @@ impl Block {
         // If a dedicated allocation isn't available, use the original
         // coherent mapping. Never require aligned DMA for an odd stride.
         let local = if shape.local {
-            gpu.buffer(shape.columns, true, false).ok()
+            optional_allocation(gpu.buffer(shape.columns, true, false))?
         } else {
             None
         };
@@ -1033,12 +1245,13 @@ impl Block {
             present: vec![false; shape.cache.map_or(0, |c| c.0)],
             max_code: vec![None; shape.cache.map_or(0, |c| c.0)],
             bucket: None,
+            base_variant: Variant::Portable,
             local,
             commands: HashMap::new(),
             stripes: HashMap::new(),
             misses: 0,
             prepare: Default::default(),
-            partitions: [None, None, None],
+            partitions: Default::default(),
             pending: None,
             completed: None,
         })
@@ -1061,22 +1274,22 @@ impl Block {
         level: &Level<'_>,
         shape: &Shape,
         stats: &mut Stats,
+        scratch: &mut [Option<Buffer>; 2],
     ) -> Result<()> {
         let data = level.data.unwrap();
         let stride = shape.stride;
         let features = level.offsets.len() - 1;
         let physical = |i: usize| level.selected.map_or(i, |s| s[i]);
         let column = |slot: usize| &data[slot * stride..(slot + 1) * stride];
-        if self.width != level.width {
-            self.present.fill(false);
-            self.max_code.fill(None);
-        }
         self.width = level.width;
         self.offsets.clear();
         self.offsets.extend_from_slice(level.offsets);
         self.layout.write(0, cast_slice(level.offsets))?;
         self.misses = features;
-        if self.cache.is_none() {
+        if !self.local {
+            *scratch = [None, None];
+        }
+        if self.cache.is_none() && !self.local {
             if level.selected.is_none() {
                 self.bins.write(0, data)?;
             } else {
@@ -1089,50 +1302,109 @@ impl Block {
 
         // Logical bin offsets always precede the slot table. Only the column
         // loads use physical indexing, including the later partition pass.
-        let slots: Vec<u32> = (0..features).map(|i| physical(i) as u32).collect();
-        self.layout
-            .write(level.offsets.len() * 4, cast_slice(&slots))?;
-        let missing: Vec<_> = slots
-            .iter()
-            .map(|&s| s as usize)
-            .filter(|&s| !self.present[s])
-            .collect();
+        let mut slots: Vec<u32> = Vec::new();
+        let missing: Vec<_> = if self.cache.is_some() {
+            slots.extend((0..features).map(|i| physical(i) as u32));
+            self.layout
+                .write(level.offsets.len() * 4, cast_slice(&slots))?;
+            slots
+                .iter()
+                .map(|&s| s as usize)
+                .filter(|&s| !self.present[s])
+                .collect()
+        } else {
+            // The compact source already carries exactly the sampled columns,
+            // in histogram order. Never reuse their identity across trees.
+            ensure!(
+                level.selected.is_none(),
+                "unexpected transient column mapping"
+            );
+            (0..features).collect()
+        };
         self.misses = missing.len();
         if self.local {
-            // Stage a reuse group for wide data or a long run of byte
-            // columns. Small byte batches keep the metadata mapping.
-            // The temporary buffer retires before the next block allocates.
             let mapped = self.meta.size / stride;
-            let batch = self.width == 2 || missing.len() > super::REUSE_COLUMNS;
-            let extra = if batch && missing.len() > mapped {
-                let capacity = missing
-                    .len()
-                    .min(super::REUSE_COLUMNS)
-                    .min(gpu.spare_bytes().min(gpu.max_range) / stride);
-                if capacity > mapped {
-                    gpu.buffer(capacity * stride, false, false).ok()
+            let unit = super::REUSE_COLUMNS;
+            // Two reuse groups amortize submission overhead when both
+            // staging buffers can be filled. Keep small and wide uploads serial.
+            let pipeline = self.width == 1 && missing.len() >= 2 * unit && mapped < unit;
+            if !pipeline {
+                *scratch = [None, None];
+            }
+            let [current, idle] = scratch;
+            if current.is_none()
+                && missing.len() > mapped
+                && (self.width == 2 || missing.len() > unit)
+            {
+                let available = gpu.spare_bytes() / stride;
+                let limit = gpu.max_range / stride;
+                let batch = if pipeline
+                    && missing.len() >= 4 * unit
+                    && available >= 4 * unit
+                    && limit >= 2 * unit
+                {
+                    2 * unit
                 } else {
-                    None
+                    unit
+                };
+                let capacity = missing.len().min(batch).min(available).min(limit);
+                if capacity > mapped {
+                    *current = optional_allocation(gpu.buffer(capacity * stride, false, false))?;
                 }
-            } else {
-                None
-            };
-            let staging = extra.as_ref().unwrap_or(&self.meta);
-            for chunk in missing.chunks(staging.size / stride) {
+            }
+            let capacity = current.as_ref().unwrap_or(&self.meta).size / stride;
+            if pipeline
+                && idle.is_none()
+                && current.as_ref().is_some_and(Buffer::coherent)
+                && missing.len() > capacity
+                && gpu.spare_bytes() >= capacity * stride
+            {
+                *idle = optional_allocation(gpu.buffer(capacity * stride, false, false))?
+                    .filter(Buffer::coherent);
+            }
+            let mut batches = missing.chunks(capacity).peekable();
+            let mut ready = false;
+            while let Some(chunk) = batches.next() {
+                let staging = current.as_ref().unwrap_or(&self.meta);
                 let mut cmd = gpu.command()?;
-                for (i, &slot) in chunk.iter().enumerate() {
-                    staging.write(i * stride, column(slot))?;
-                    cmd.copy(staging, &self.bins, i * stride, slot * stride, stride)?;
+                if !ready {
+                    for (i, &slot) in chunk.iter().enumerate() {
+                        staging.write(i * stride, column(slot))?;
+                    }
                 }
+                cmd.copy_columns(staging, &self.bins, chunk, stride)?;
                 cmd.barrier();
                 cmd.finish()?;
-                gpu.submit(&[&cmd])?;
+                if let (Some(next), Some(target)) = (batches.peek(), idle.as_mut()) {
+                    // No queue lock is needed to fill a separate, uniquely
+                    // owned mapping. Join both jobs before reusing either one.
+                    let (submitted, filled) = rayon::join(
+                        || gpu.submit(&[&cmd]),
+                        || {
+                            next.iter().enumerate().try_for_each(|(i, &slot)| {
+                                target.stage_exclusive(i * stride, column(slot))
+                            })
+                        },
+                    );
+                    submitted?;
+                    filled?;
+                    std::mem::swap(current, idle);
+                    ready = true;
+                } else {
+                    gpu.submit(&[&cmd])?;
+                }
                 stats.uploads += 1;
+            }
+            if !pipeline {
+                *scratch = [None, None];
             }
         } else {
             for &slot in &missing {
                 self.bins.write(slot * stride, column(slot))?;
             }
+        }
+        if self.cache.is_none() {
+            return Ok(());
         }
         for slot in missing {
             self.present[slot] = true;
@@ -1328,6 +1600,8 @@ enum Histogram {
 impl Histogram {
     fn tile_rows(self) -> usize {
         match self {
+            Self::Narrow(narrow::Mode::Batch2Large)
+            | Self::PreparedNarrow(narrow::Mode::Batch2Large) => narrow::LARGE_TILE,
             Self::WideBatch(plan) => plan.tile_rows(),
             _ => TILE,
         }
@@ -1446,25 +1720,31 @@ struct Programs {
 impl Programs {
     fn new(gpu: &Gpu) -> Result<Self> {
         let resident = |name| gpu.program(RESIDENT, name, BINDINGS);
+        let (clear, winner) = rayon::join(
+            || resident("level_clear"),
+            || {
+                if gpu.score_threads >= 128 {
+                    gpu.program(score::TILED, "subgroup_winner", BINDINGS)
+                        .or_else(|_| resident("level_winner"))
+                } else {
+                    resident("level_winner")
+                }
+            },
+        );
         Ok(Self {
             prepare: None,
             prepare_narrow: Default::default(),
             try_prepare: true,
             stripes: schedule::Kernels::default(),
             narrow: narrow::Narrow::default(),
-            clear: resident("level_clear")?,
+            clear: clear?,
             hist: None,
             wide: None,
             wide_batch: Default::default(),
             reuse: None,
             try_reuse: true,
-            scoring: Scoring::new(gpu)?,
-            winner: if gpu.score_threads >= 128 {
-                gpu.program(score::TILED, "subgroup_winner", BINDINGS)
-                    .or_else(|_| resident("level_winner"))?
-            } else {
-                resident("level_winner")?
-            },
+            scoring: Scoring::new(gpu),
+            winner: winner?,
             partition: None,
             segments: None,
             folded: None,
@@ -1542,6 +1822,30 @@ impl Programs {
         Ok(Histogram::Wide)
     }
 
+    fn record_histogram(
+        &self,
+        cmd: &mut Command,
+        bindings: &[&Buffer; BINDINGS],
+        hist: Histogram,
+    ) -> Result<()> {
+        let histogram = match hist {
+            Histogram::Narrow(mode) | Histogram::PreparedNarrow(mode) => self.narrow.program(mode),
+            Histogram::Portable => self.hist.as_ref().context("missing portable histogram")?,
+            Histogram::WideBatch(plan) => self.wide_batch[&plan].as_ref().unwrap(),
+            Histogram::Wide => self.wide.as_ref().unwrap(),
+            Histogram::Reuse => self.reuse.as_ref().unwrap(),
+        };
+        let meta = bindings[3];
+        for (i, program) in [&self.clear, histogram].into_iter().enumerate() {
+            if i == 0 && matches!(hist, Histogram::PreparedNarrow(_)) {
+                continue;
+            }
+            cmd.barrier();
+            cmd.bind(program, bindings)?;
+            cmd.indirect(meta, meta.size - INDIRECT + 12 * i)?;
+        }
+        Ok(())
+    }
     fn record_level(
         &self,
         gpu: &Gpu,
@@ -1550,30 +1854,16 @@ impl Programs {
         variant: Variant,
         pack: Option<&Program>,
     ) -> Result<Command> {
-        let histogram = match hist {
-            Histogram::Narrow(mode) | Histogram::PreparedNarrow(mode) => self.narrow.program(mode),
-            Histogram::Portable => self.hist.as_ref().context("missing portable histogram")?,
-            Histogram::WideBatch(plan) => self.wide_batch[&plan].as_ref().unwrap(),
-            Histogram::Wide => self.wide.as_ref().unwrap(),
-            Histogram::Reuse => self.reuse.as_ref().unwrap(),
-        };
         let mut cmd = gpu.command()?;
+        self.record_histogram(&mut cmd, bindings, hist)?;
         let meta = bindings[3];
         let score = self.scoring.program(variant);
         let phases: &[(usize, &Program)] = if variant == Variant::Short {
-            &[(0, &self.clear), (1, histogram), (3, score)]
+            &[(3, score)]
         } else {
-            &[
-                (0, &self.clear),
-                (1, histogram),
-                (2, score),
-                (3, &self.winner),
-            ]
+            &[(2, score), (3, &self.winner)]
         };
         for &(i, program) in phases {
-            if i == 0 && matches!(hist, Histogram::PreparedNarrow(_)) {
-                continue;
-            }
             cmd.barrier();
             cmd.bind(program, bindings)?;
             cmd.indirect(meta, meta.size - INDIRECT + 12 * i)?;
@@ -1592,19 +1882,24 @@ impl Programs {
     }
 
     fn partition_programs(gpu: &Gpu, code: &[u8]) -> Result<[Program; 3]> {
-        Ok([
-            gpu.program(code, "partition_count", BINDINGS)?,
-            gpu.program(code, "partition_scan", BINDINGS)?,
-            gpu.program(code, "level_partition", BINDINGS)?,
-        ])
+        let (count, (scan, scatter)) = rayon::join(
+            || gpu.program(code, "partition_count", BINDINGS),
+            || {
+                rayon::join(
+                    || gpu.program(code, "partition_scan", BINDINGS),
+                    || gpu.program(code, "level_partition", BINDINGS),
+                )
+            },
+        );
+        Ok([count?, scan?, scatter?])
     }
 
     fn prepare_fold(&mut self, gpu: &Gpu) -> bool {
         if self.folded.is_none() {
-            let Ok(count) = gpu.program(SEGMENTS, "partition_count", BINDINGS) else {
-                return false;
-            };
-            let Ok(scatter) = gpu.program(SEGMENTS, "partition_fold", BINDINGS) else {
+            let (Ok(count), Ok(scatter)) = rayon::join(
+                || gpu.program(SEGMENTS, "partition_count", BINDINGS),
+                || gpu.program(SEGMENTS, "partition_fold", BINDINGS),
+            ) else {
                 return false;
             };
             self.folded = Some([count, scatter]);
@@ -1658,4 +1953,141 @@ impl Programs {
         command.finish()?;
         Ok(command)
     }
+}
+
+#[test]
+#[ignore = "requires Vulkan device-local columns and two coherent staging buffers"]
+fn double_buffered_upload_preserves_resampled_columns() -> Result<()> {
+    let gpu = Gpu::new(0, None)?;
+    const ROWS: usize = 65_540; // Aligned for copies, not a power of two.
+    const COLS: usize = 12 * super::REUSE_COLUMNS + 6;
+    let width = |slot: usize| 255 - slot % 7;
+    let total = (0..COLS).map(width).sum::<usize>();
+    let mut data = vec![0u8; COLS * ROWS];
+    for (slot, column) in data.chunks_exact_mut(ROWS).enumerate() {
+        for (row, code) in column.iter_mut().enumerate() {
+            *code = if (row + slot) % 97 == 0 {
+                255
+            } else {
+                ((row * 31 + slot * 17 + row / 256) % width(slot)) as u8
+            };
+        }
+    }
+
+    // Four chunks, then three, then a small tail and a hit-only reorder.
+    // Exercise both swap parities and a stale layout of equal size.
+    let cold: Vec<_> = (0..COLS).step_by(2).collect();
+    let mixed: Vec<_> = (0..COLS)
+        .rev()
+        .filter(|&s| s % 8 == 0 || (s >= 8 && s % 2 == 1))
+        .collect();
+    let mut staging = [None, None];
+    let mut stats = Stats::default();
+    let mut cache = None;
+    let mut present = vec![false; COLS];
+    let mut expected = vec![0xa5u8; data.len()];
+    let mut actual = expected.clone();
+    for (round, selected) in [cold, mixed, vec![7, 2, 5, 1, 0, 3], vec![0, 5, 3, 7, 1, 2]]
+        .into_iter()
+        .enumerate()
+    {
+        let mut offsets = vec![0u32];
+        let mut misses = 0;
+        for &slot in &selected {
+            offsets.push(*offsets.last().unwrap() + width(slot) as u32);
+            if !present[slot] {
+                let range = slot * ROWS..(slot + 1) * ROWS;
+                expected[range.clone()].copy_from_slice(&data[range]);
+                present[slot] = true;
+                misses += 1;
+            }
+        }
+        let level = Level {
+            id: 0,
+            depth: 0,
+            width: 1,
+            data: Some(&data),
+            selected: Some(&selected),
+            cache_shape: Some((COLS, total)),
+            offsets: &offsets,
+            rows: &[],
+            nodes: &[],
+            totals: &[],
+            inv_scales: [1.; 2],
+            params: [0.; 3],
+        };
+        let mut shape = Shape::root(&gpu, &level, ROWS, [1, 1])?;
+        shape.local = true;
+        if cache.is_none() {
+            let block = Block::new(&gpu, &shape)?;
+            ensure!(block.local, "test requires a device-local column cache");
+            block.bins.write(0, &actual)?;
+            cache = Some(block);
+        }
+        let block = cache.as_mut().unwrap();
+        assert!(block.fits(&shape));
+        let before = stats.uploads;
+        block.upload(&gpu, &level, &shape, &mut stats, &mut staging)?;
+        assert_eq!(block.misses, misses, "round {round}");
+        assert_eq!(block.present, present, "round {round}");
+        if round < 2 {
+            let [Some(a), Some(b)] = &staging else {
+                anyhow::bail!("test requires both staging buffers to be retained");
+            };
+            assert!(a.coherent() && b.coherent() && !a.same(b));
+            let mut shared = a.clone();
+            assert!(shared.stage_exclusive(0, &[0]).is_err());
+            assert_eq!(stats.uploads - before, 4 - round);
+        } else {
+            assert!(staging.iter().all(Option::is_none));
+            assert_eq!(stats.uploads - before, usize::from(misses != 0));
+        }
+
+        // Verify logical offsets and physical slots even on a hit-only reorder.
+        let mut layout = vec![0u32; offsets.len() + selected.len()];
+        block.layout.read(0, cast_slice_mut(&mut layout))?;
+        assert_eq!(&layout[..offsets.len()], offsets.as_slice());
+        let slots: Vec<u32> = selected.iter().map(|&s| s as u32).collect();
+        assert_eq!(&layout[offsets.len()..], slots.as_slice());
+        actual.fill(0xff);
+        block.bins.read(0, &mut actual)?;
+        if let Some(i) = actual.iter().zip(&expected).position(|(a, b)| a != b) {
+            panic!(
+                "round {round}, slot {}, row {}: got {}, expected {}",
+                i / ROWS,
+                i % ROWS,
+                actual[i],
+                expected[i]
+            );
+        }
+    }
+    assert!(present.iter().all(|&p| p));
+    Ok(())
+}
+
+#[test]
+fn complete_bytes_checks_resampled_slots_and_logical_widths() {
+    let mut maxima = [None; 3];
+    let mut check = |selected: &[usize], offsets: &[u32]| {
+        let level = Level {
+            id: 0,
+            depth: 0,
+            width: 1,
+            data: Some(&[1, 2, 0, 255, 3, 4]),
+            selected: Some(selected),
+            cache_shape: Some((3, 12)),
+            offsets,
+            rows: &[],
+            nodes: &[],
+            totals: &[],
+            inv_scales: [1.; 2],
+            params: [0.; 3],
+        };
+        complete_bytes(&level, 2, &mut maxima)
+    };
+    assert!(check(&[2, 0], &[0, 5, 8]));
+    assert!(!check(&[2, 1], &[0, 5, 260]));
+    assert!(check(&[0, 2], &[0, 3, 8]));
+    assert!(!check(&[0, 2], &[0, 3, 7]));
+    assert_eq!(maxima, [Some(2), Some(255), Some(4)]);
 }

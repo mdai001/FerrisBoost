@@ -15,6 +15,7 @@ use gpu::{Buffer, Gpu};
 use resident::{Engine, Level};
 
 mod basic;
+pub(crate) mod explain;
 pub(crate) mod gpu;
 mod margins;
 pub(crate) mod predict;
@@ -167,6 +168,7 @@ struct Worker {
     stream: Option<stream::Stream>,
     streaming: bool,
     quant: quantize::Quantizer,
+    margin_table: margins::Table,
     pending: Option<(Buffer, Option<usize>)>,
     updates: Option<leaf::Updates>,
     rows: usize,
@@ -202,28 +204,47 @@ impl Worker {
         }
         self.streaming = false;
         let pending = self.pending.take();
-        if !self.gpu.fp64 || self.depth == 0 || self.depth > 10 || self.rows == 0 {
+        if !self.gpu.fp64
+            || self.depth == 0
+            || self.depth > crate::types::MAX_DEPTH_LIMIT as usize
+            || self.rows == 0
+        {
             return Ok(false);
         }
         if !blocks.is_empty() {
-            if self.engine.take().is_some() {
+            if self.engine.take().is_some() && pending.is_none() {
                 // Cached descriptors retain the old arena. Retire them and
                 // the fixed pairs before allocating the streaming frontier.
                 self.quant = quantize::Quantizer::new(self.gpu.clone());
             }
             if let Some(budget) = self.budget {
                 let st = self.stream.get_or_insert_with(|| {
-                    stream::Stream::new(self.gpu.clone(), self.depth, budget)
+                    // The stream estimate already includes the fixed pairs. At
+                    // first use, charge all *other* live allocations (including
+                    // the quantizer input, summary and readback) at driver size.
+                    // Later calls reuse this frontier, so never subtract it twice.
+                    let fixed = if pending.is_some() { self.rows * 16 } else { 0 };
+                    let available = self.gpu.spare_bytes().saturating_add(fixed);
+                    stream::Stream::new(self.gpu.clone(), self.depth, budget.min(available))
                 });
-                self.streaming = st.begin(pairs, blocks, columns)?;
+                self.streaming = st.begin(
+                    pairs,
+                    blocks,
+                    columns,
+                    pending.as_ref().map(|(buffer, _)| (buffer, self.rows)),
+                )?;
                 if !self.streaming {
                     self.stream = None;
                 }
             }
+            if !self.streaming {
+                // Basic consumes the same device pairs if the tiled frontier did not fit.
+                self.pending = pending;
+            }
             return Ok(self.streaming);
         }
         self.stream = None;
-        if self.depth > 8 {
+        if self.depth > 8 && pending.is_none() {
             return Ok(false);
         }
         if self.engine.is_none() {
@@ -253,17 +274,83 @@ fn enabled(name: &str, default: bool) -> bool {
     std::env::var(name).map_or(default, |s| s == "1")
 }
 impl VulkanHist {
+    // Split a streamed block at feature boundaries. The slices handed to
+    // different devices are disjoint even for uneven and empty bin ranges.
+    fn build_shards(
+        &self,
+        bytes: &[u8],
+        width: usize,
+        stride: usize,
+        offsets: &[u32],
+        targets: &mut [(&[RowId], &mut [GradPairFixed])],
+    ) -> Result<()> {
+        let features = offsets.len() - 1;
+        let count = features.min(self.workers.len());
+        ensure!(
+            bytes.len() / stride == features
+                && offsets[0] == 0
+                && offsets.windows(2).all(|pair| pair[0] <= pair[1]),
+            "invalid sharded Vulkan columns"
+        );
+        let mut shards: Vec<_> = (0..count)
+            .map(|_| Vec::with_capacity(targets.len()))
+            .collect();
+        for (rows, output) in targets.iter_mut() {
+            ensure!(
+                output.len() == offsets[features] as usize,
+                "invalid Vulkan histogram size"
+            );
+            let mut rest = &mut output[..];
+            for (i, shard) in shards.iter_mut().enumerate() {
+                let lo = i * features / count;
+                let hi = (i + 1) * features / count;
+                let (part, tail) = rest.split_at_mut((offsets[hi] - offsets[lo]) as usize);
+                shard.push((*rows, part));
+                rest = tail;
+            }
+        }
+        shards
+            .into_par_iter()
+            .enumerate()
+            .try_for_each(|(i, mut shard)| {
+                let lo = i * features / count;
+                let hi = (i + 1) * features / count;
+                let local: Vec<_> = offsets[lo..=hi].iter().map(|o| o - offsets[lo]).collect();
+                let mut w = self.worker(i)?;
+                let fixed = w
+                    .pending
+                    .as_ref()
+                    .context("missing sharded Vulkan gradients")?
+                    .0
+                    .clone();
+                let rows = w.rows;
+                w.basic()?.build(
+                    &bytes[lo * stride..hi * stride],
+                    width,
+                    &local,
+                    &[],
+                    &mut shard,
+                    Some((&fixed, rows)),
+                )
+            })
+    }
+
     fn sample_input(
         &self,
         input: quantize::Input<'_>,
         threshold: u64,
         tree_key: u64,
     ) -> Result<Option<(GradQuantizer, GradPairFixed, usize, usize)>> {
+        // Multiple column owners still partition from a common host row order.
+        // They need the bitmap path, including when the first GPU can sample.
+        if self.workers.len() != 1 {
+            return Ok(None);
+        }
         let mut w = self.worker(0)?;
         if !w.quant.can_sample(input.len()) {
             return Ok(None);
         }
-        let first = w.engine.is_none();
+        let first = w.rows == 0;
         let arena = w.root_target(input.len())?;
         let prep = quantize::Preparation::Sample {
             threshold,
@@ -278,7 +365,12 @@ impl VulkanHist {
         w.pending = Some((buffer, Some(active)));
         w.rows = input.len();
         if first && enabled("FB_VULKAN_PROFILE", false) {
-            eprintln!("vk_profile device_quant rows={} device_root=true readback_bytes=40 sampled=true selected={selected} logistic={} upload_bytes={}",input.len(),!matches!(input, quantize::Input::Pairs(_)),input.bytes().len());
+            eprintln!(
+                "vk_profile device_quant rows={} device_root=true readback_bytes=40 sampled=true selected={selected} logistic={} upload_bytes={}",
+                input.len(),
+                !matches!(input, quantize::Input::Pairs(_)),
+                input.bytes().len()
+            );
         }
         Ok(Some((q, root, active, selected)))
     }
@@ -289,11 +381,33 @@ impl VulkanHist {
         rows: usize,
         features: usize,
     ) -> Result<(Self, Option<usize>)> {
+        Self::new_with_device(selector, depth, params, rows, features, Gpu::training)
+    }
+
+    pub(crate) fn new_with_device(
+        selector: &str,
+        depth: u32,
+        params: &crate::types::TrainParams,
+        rows: usize,
+        features: usize,
+        open: impl Fn(gpu::Info, Option<usize>, usize, bool) -> Result<Arc<Gpu>>,
+    ) -> Result<(Self, Option<usize>)> {
+        ensure!(
+            params.gpu_math == crate::types::GpuMath::Exact,
+            "Vulkan supports only gpu_math='exact'. Use CUDA for gpu_math='fast'"
+        );
+        let explicit = params.device_quantize == Some(true);
         let leaves = params.max_leaves;
         let budget = params.gpu_memory_budget;
         ensure!(budget != Some(0), "gpu_memory_budget must be positive");
         let selected = gpu::select(selector)?;
         ensure!(!selected.is_empty(), "No Vulkan devices selected");
+        if explicit {
+            ensure!(
+                depth <= crate::types::MAX_DEPTH_LIMIT,
+                "Vulkan device_quantize=True requires max_depth 0..=14"
+            );
+        }
         let mut leaf_updates = enabled("FB_VULKAN_LEAF", false) && selected.len() == 1;
         let budget = budget.or_else(|| selected.iter().map(|x| x.budget).min().filter(|&b| b > 0));
         let mut workers = Vec::new();
@@ -314,6 +428,7 @@ impl VulkanHist {
             1
         };
         let mut resident_capable = true;
+        let single = selected.len() == 1;
         for info in selected {
             // Opening a queue does not imply a usable parallel block. The
             // scheduler checks the actual plan after column selection.
@@ -322,7 +437,16 @@ impl VulkanHist {
                 && selected_columns >= 2 * REUSE_COLUMNS
                 && (features > params.cols_per_block.max(1)
                     || features.saturating_mul(rows).saturating_mul(2) > info.max_range);
-            let gpu = Gpu::training(info.index, budget, capacity, auto_blocks)?;
+            let gpu = if single {
+                open(info, budget, capacity, auto_blocks)?
+            } else {
+                Gpu::training(info, budget, capacity, auto_blocks)?
+            };
+            if explicit {
+                quantize::check_device(&gpu, rows).with_context(|| {
+                    format!("Vulkan device_quantize=True on vulkan:{}", gpu.info.index)
+                })?;
+            }
             ensure!(
                 gpu.supports_storage_bindings(5),
                 "Vulkan training requires five storage buffer bindings"
@@ -333,6 +457,7 @@ impl VulkanHist {
             leaf_updates &= gpu.max_threads >= 256;
             workers.push(Mutex::new(Worker {
                 quant: quantize::Quantizer::new(gpu.clone()),
+                margin_table: margins::Table::default(),
                 pending: None,
                 updates: None,
                 rows: 0,
@@ -346,17 +471,55 @@ impl VulkanHist {
                 budget,
             }));
         }
-        let single = workers.len() == 1;
         Ok((
             Self {
                 workers,
                 resident_capable,
                 batch_roots: resident_capable && single && enabled("FB_VULKAN_BATCH_ROOTS", true),
-                device_quant: std::env::var("FB_VULKAN_QUANTIZE").ok().map(|v| v == "1"),
+                device_quant: params
+                    .device_quantize
+                    .or_else(|| std::env::var("FB_VULKAN_QUANTIZE").ok().map(|v| v == "1")),
                 leaf_updates: leaf_updates && resident_capable,
             },
             budget,
         ))
+    }
+    // Only the Python single-file reader currently offers an idle caller.
+    #[cfg(feature = "python")]
+    pub(crate) fn prepare_logistic(
+        &mut self,
+        rows: usize,
+        features: usize,
+        rounds: usize,
+        waiting: &dyn Fn() -> bool,
+    ) {
+        if rounds < 2
+            || self.leaf_updates
+            || !self.defer_quantization(rows)
+            || !self.supports_packed_logistic(rows)
+            || !self.resident_margins(true, rows.saturating_mul(rounds))
+            || !enabled("FB_VULKAN_OVERLAP_TABLE", true)
+        {
+            return;
+        }
+        let started = std::time::Instant::now();
+        if let Ok(w) = self.workers[0].get_mut() {
+            // A lower bound only. Fixed pairs, row indices, resident margins,
+            // upload scratch, one row map and the narrow column payload.
+            // Full admission uses the actual bin counts after ingestion.
+            let minimum = (16 + 8 + 8 + 8 + 4usize)
+                .saturating_add(features)
+                .saturating_mul(rows);
+            if w.budget.is_some_and(|limit| minimum <= limit) && waiting() {
+                w.margin_table = margins::Table::while_reading(waiting);
+            }
+        }
+        if enabled("FB_VULKAN_PROFILE", false) {
+            eprintln!(
+                "vk_profile exact_table overlap_ms={:.3}",
+                started.elapsed().as_secs_f64() * 1e3
+            );
+        }
     }
     fn worker(&self, i: usize) -> Result<MutexGuard<'_, Worker>> {
         self.workers[i]
@@ -379,6 +542,10 @@ fn decode(packets: Packets, offsets: &[u32]) -> Result<Vec<Winner>> {
     packets.iter().map(|p| decode_score(p, offsets)).collect()
 }
 impl HistogramBackend for VulkanHist {
+    fn is_vulkan(&self) -> bool {
+        true
+    }
+
     fn build(
         &self,
         data: BinSlice<'_>,
@@ -388,8 +555,23 @@ impl HistogramBackend for VulkanHist {
         targets: &mut [(&[RowId], &mut [GradPairFixed])],
     ) -> Result<()> {
         let width = data.width().bytes();
-        let stride = pairs
-            .len()
+        let mut worker = self.worker(0)?;
+        let device = if pairs.is_empty() {
+            Some((
+                worker
+                    .pending
+                    .as_ref()
+                    .context("missing blocked Vulkan gradients")?
+                    .0
+                    .clone(),
+                worker.rows,
+            ))
+        } else {
+            None
+        };
+        let stride = device
+            .as_ref()
+            .map_or(pairs.len(), |(_, rows)| *rows)
             .checked_mul(width)
             .context("Vulkan column size overflow")?;
         let bytes = data.as_le_bytes();
@@ -422,9 +604,114 @@ impl HistogramBackend for VulkanHist {
         } else {
             bytes
         };
-        self.worker(0)?
-            .basic()?
-            .build(bytes, width, offsets, pairs, targets)
+        if self.workers.len() > 1 && device.is_some() && offsets.len() > 2 {
+            drop(worker);
+            return self.build_shards(bytes, width, stride, offsets, targets);
+        }
+        worker.basic()?.build(
+            bytes,
+            width,
+            offsets,
+            pairs,
+            targets,
+            device.as_ref().map(|(buffer, rows)| (buffer, *rows)),
+        )
+    }
+    fn begin_rules(
+        &self,
+        pairs: &[GradPairFixed],
+        bytes: usize,
+        width: usize,
+        bins: usize,
+        physical_blocks: usize,
+    ) -> Result<bool> {
+        if !self.resident_capable || self.workers.len() != 1 {
+            return Ok(false);
+        }
+        let mut w = self.worker(0)?;
+        if !resident::rule_allocations_fit(physical_blocks, w.gpu.allocation_limit())
+            || w.gpu.shared_bytes < 4096
+            || bytes > w.gpu.max_range
+            || bins.div_ceil(64) > w.gpu.grid[0] as usize
+        {
+            return Ok(false);
+        }
+        // Keep pending fixed pairs alive for Basic if the optional rule
+        // frontier cannot be reserved. No columns have been consumed yet.
+        let prepared = (|| -> Result<bool> {
+            if w.engine.is_none() {
+                w.engine = Some(Engine::new(w.gpu.clone(), w.depth, w.leaves)?);
+            }
+            let device = if pairs.is_empty() {
+                Some(
+                    w.pending
+                        .as_ref()
+                        .context("missing Vulkan rule gradients")?
+                        .0
+                        .clone(),
+                )
+            } else {
+                w.rows = pairs.len();
+                None
+            };
+            let rows = w.rows;
+            let engine = w.resident()?;
+            engine.prepare_rules(bytes, width)?;
+            if let Some(buffer) = device {
+                engine.begin_buffer(&buffer, rows, None)?;
+            } else {
+                engine.begin(pairs)?;
+            }
+            Ok(true)
+        })();
+        match prepared {
+            Err(e)
+                if e.downcast_ref::<ash::vk::Result>()
+                    != Some(&ash::vk::Result::ERROR_DEVICE_LOST) =>
+            {
+                w.engine = None;
+                if enabled("FB_VULKAN_PROFILE", false) {
+                    eprintln!("vk_profile rules_declined {e}");
+                }
+                Ok(false)
+            }
+            result => result,
+        }
+    }
+    fn rule_level(
+        &self,
+        id: usize,
+        depth: usize,
+        cache_shape: Option<(usize, usize)>,
+        data: Option<BinSlice<'_>>,
+        selected: Option<&[usize]>,
+        offsets: &[u32],
+        rows: &[RowId],
+        nodes: &[[u32; 4]],
+        totals: &[GradPairFixed],
+        inv_scales: [f64; 2],
+        rules: crate::hist::SplitRules<'_>,
+    ) -> Result<Vec<Winner>> {
+        let p = rules.params;
+        let level = Level {
+            id,
+            depth,
+            cache_shape,
+            width: data.map_or(0, |d| d.width().bytes()),
+            data: data.map(|d| d.as_le_bytes()),
+            selected,
+            offsets,
+            rows,
+            nodes,
+            totals,
+            inv_scales,
+            params: [p.lambda, p.gamma, p.min_child_weight],
+        };
+        let packets = self
+            .worker(0)?
+            .resident()?
+            .run_inner(level, false, Some(&rules))?;
+        resident::special::decode(packets, totals, &rules, offsets)
     }
     fn begin_tree(
         &self,
@@ -439,8 +726,16 @@ impl HistogramBackend for VulkanHist {
         }
         if self.workers.len() == 1 {
             let mut worker = self.worker(0)?;
+            // The first sampled root consumes the table before begin_tree.
+            // A fallback must not retain unused speculative host data.
+            worker.margin_table = margins::Table::default();
             let streaming = worker.begin(pairs, blocks, columns)?;
             return Ok(streaming);
+        }
+        // A tiled frontier is single-device. Keep every pending buffer live
+        // for the column-sharded Basic builder if the full frontier did not fit.
+        if !blocks.is_empty() {
+            return Ok(false);
         }
         for i in 0..self.workers.len() {
             self.worker(i)?.begin(pairs, &[], None)?;
@@ -461,6 +756,9 @@ impl HistogramBackend for VulkanHist {
             let Ok(w) = worker.lock() else {
                 return (0, 0);
             };
+            if peak > 128 && w.gpu.grid.iter().any(|&limit| peak > limit as usize) {
+                return (0, 0);
+            }
             range = range.min(w.gpu.max_range);
             scratch = scratch.max(resident::partition_scratch(
                 &w.gpu,
@@ -473,12 +771,15 @@ impl HistogramBackend for VulkanHist {
     }
     fn defer_quantization(&self, rows: usize) -> bool {
         self.resident_capable
-            && self.workers.len() == 1
-            && self.worker(0).is_ok_and(|w| {
-                (1..=8).contains(&w.depth)
-                    && self
-                        .device_quant
-                        .unwrap_or_else(|| w.quant.prefer_device(rows))
+            && (self.workers.len() == 1 || self.device_quant == Some(true))
+            && self.workers.iter().all(|worker| {
+                worker.lock().is_ok_and(|w| {
+                    w.depth <= crate::types::MAX_DEPTH_LIMIT as usize
+                        && ((1..=8).contains(&w.depth) || self.device_quant == Some(true))
+                        && self
+                            .device_quant
+                            .unwrap_or_else(|| w.quant.prefer_device(rows))
+                })
             })
     }
     fn resident_margins(&self, first: bool, work: usize) -> bool {
@@ -491,10 +792,23 @@ impl HistogramBackend for VulkanHist {
     fn start_margins(&self, pred: &[f32], labels: &[f32], spare: usize) -> Result<bool> {
         let mut w = self.worker(0)?;
         ensure!(w.quant.margins.is_none(), "training margins already active");
-        if let Some(e) = w.engine.as_mut() {
-            e.clear_traversal();
-        }
-        w.quant.margins = margins::Margins::new(&w.gpu, pred, labels, spare)?;
+        let table_gpu = w.gpu.clone();
+        let prefix = std::mem::take(&mut w.margin_table);
+        let prepare = || margins::Margins::new(&table_gpu, pred, labels, spare, prefix);
+        // The first sampled root needs both pipelines and the host-specific
+        // exponential table. Building programs needs no row arena or queue.
+        let margins = if w.engine.is_none() {
+            let gpu = w.gpu.clone();
+            let (depth, leaves) = (w.depth, w.leaves);
+            let (engine, table) = rayon::join(|| Engine::new(gpu, depth, leaves), prepare);
+            w.engine = Some(engine?);
+            table?
+        } else {
+            let table = prepare()?;
+            w.resident()?.clear_traversal();
+            table
+        };
+        w.quant.margins = margins;
         Ok(w.quant.margins.is_some())
     }
     fn sample_margin_root(
@@ -539,6 +853,9 @@ impl HistogramBackend for VulkanHist {
         pairs: &[GradPair],
         q: &GradQuantizer,
     ) -> Result<Option<(GradPairFixed, usize)>> {
+        if self.workers.len() != 1 {
+            return Ok(None);
+        }
         let mut w = self.worker(0)?;
         if !w.quant.can_stage_root(pairs.len()) {
             return Ok(None);
@@ -569,27 +886,46 @@ impl HistogramBackend for VulkanHist {
         pairs: &[GradPair],
         q: &GradQuantizer,
     ) -> Result<Option<(GradPairFixed, Vec<u64>)>> {
-        let mut w = self.worker(0)?;
-        if !w.gpu.fp64 || !w.quant.can_run(pairs.len()) {
-            return Ok(None);
-        }
-        let (buffer, root, rows) = w
-            .quant
-            .run(pairs, quantize::Preparation::Scaled(q), None)?
-            .context("missing Vulkan bitmap quantizer")?;
-        let quantize::Rows::Bitmap(words) = rows else {
-            anyhow::bail!("missing Vulkan bitmap")
+        let quantize = |i| -> Result<_> {
+            let mut w = self.worker(i)?;
+            let (buffer, root, rows) = w
+                .quant
+                .run(pairs, quantize::Preparation::Scaled(q), None)?
+                .context("missing Vulkan bitmap quantizer")?;
+            let quantize::Rows::Bitmap(words) = rows else {
+                anyhow::bail!("missing Vulkan bitmap")
+            };
+            w.pending = Some((buffer, None));
+            w.rows = pairs.len();
+            if enabled("FB_VULKAN_PROFILE", false) && w.engine.is_none() {
+                eprintln!(
+                    "vk_profile device_quant rows={} bitmap_bytes={} adapter={}",
+                    pairs.len(),
+                    words.len() * 8,
+                    w.gpu.info.index
+                );
+            }
+            Ok((root, words))
         };
-        w.pending = Some((buffer, None));
-        w.rows = pairs.len();
-        if enabled("FB_VULKAN_PROFILE", false) && w.engine.is_none() {
-            eprintln!(
-                "vk_profile device_quant rows={} bitmap_bytes={}",
-                pairs.len(),
-                words.len() * 8
-            );
+        if self.workers.len() == 1 {
+            if !self.worker(0)?.quant.can_run(pairs.len()) {
+                return Ok(None);
+            }
+            return quantize(0).map(Some);
         }
-        Ok(Some((root, words)))
+        // Each adapter consumes the same masked f32 pairs and scale. Keep
+        // fixed pairs local and check exact agreement before building a tree.
+        (0..self.workers.len())
+            .into_par_iter()
+            .map(quantize)
+            .try_reduce_with(|a, b| {
+                ensure!(
+                    a == b,
+                    "Vulkan adapters disagree on quantized root or active rows"
+                );
+                Ok(a)
+            })
+            .transpose()
     }
     fn batch_roots(&self) -> bool {
         self.batch_roots
@@ -807,6 +1143,14 @@ impl HistogramBackend for VulkanHist {
         }
         Ok(Some(w.resident()?.partition(depth, jobs, &[])?))
     }
+    fn update_from_rules(
+        &self,
+        tree: &mut [[u32; 6]],
+        masks: &[u32],
+        pred: &mut [f32],
+    ) -> Result<bool> {
+        self.worker(0)?.resident()?.apply_rules(tree, masks, pred)
+    }
     fn update_from_bins(&self, tree: &mut [[u32; 6]], pred: &mut [f32]) -> Result<bool> {
         if self.workers.len() != 1 {
             return Ok(false);
@@ -815,10 +1159,12 @@ impl HistogramBackend for VulkanHist {
         let w = &mut *w;
         if let (Some(engine), Some(output)) = (&mut w.engine, w.quant.delta_buffer()) {
             let live = w.quant.margins.is_some();
-            let ok = engine.traverse(tree, pred, output, live)?;
+            let ok = engine.traverse(tree, pred, output, live, &[])?;
             if ok {
                 if let Some(m) = w.quant.margins.as_mut() {
                     m.updates += 1;
+                } else {
+                    w.quant.traffic.delta_bytes += (pred.len() * 4) as u64;
                 }
             }
             return Ok(ok);
@@ -866,10 +1212,23 @@ impl HistogramBackend for VulkanHist {
         cat_words: &[u32],
     ) -> Result<Option<usize>> {
         if self.workers.len() == 1 || rows.len() < self.workers.len() {
-            return self
-                .worker(0)?
+            let mut w = self.worker(0)?;
+            // Disk inputs can require one extra column and both row slices
+            // alongside the live frontier. A failed reservation may replay
+            // the level from immutable host spans. Never mask device errors.
+            let result = w
                 .basic()?
                 .partition(column, rows, cut, missing_left, cat_words);
+            return match gpu::optional_allocation(result)? {
+                Some(left) => Ok(left),
+                None => {
+                    w.basic = None;
+                    if enabled("FB_VULKAN_PROFILE", false) {
+                        eprintln!("vk_profile partition_host reason=allocation");
+                    }
+                    Ok(None)
+                }
+            };
         }
         // Shard contiguous input ranges. Joining all left slices, then all
         // right slices, preserves the stable order of a single-device split.
@@ -879,14 +1238,22 @@ impl HistogramBackend for VulkanHist {
             .enumerate()
             .map(|(id, input)| -> Result<_> {
                 let mut shard = input.to_vec();
-                let left = self
-                    .worker(id)?
+                let mut w = self.worker(id)?;
+                let result = w
                     .basic()?
-                    .partition(column, &mut shard, cut, missing_left, cat_words)?
-                    .context("Vulkan row partition unavailable")?;
-                Ok((shard, left))
+                    .partition(column, &mut shard, cut, missing_left, cat_words);
+                let Some(Some(left)) = gpu::optional_allocation(result)? else {
+                    w.basic = None;
+                    return Ok(None);
+                };
+                Ok(Some((shard, left)))
             })
             .collect::<Result<Vec<_>>>()?;
+        // No host rows have been changed yet. Replay the entire split if
+        // any shard lacked scratch space. Device and execution errors propagate.
+        let Some(parts) = parts.into_iter().collect::<Option<Vec<_>>>() else {
+            return Ok(None);
+        };
         let left = parts.iter().map(|(_, n)| *n).sum();
         let (mut lo, mut hi) = (0, left);
         for (part, n) in parts {

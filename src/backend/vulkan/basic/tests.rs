@@ -71,8 +71,22 @@ fn run_width_case(
         (reordered_subset.as_slice(), subset_out.as_mut_slice()),
         (empty.as_slice(), empty_out.as_mut_slice()),
     ];
-    basic.build(&packed, code_width, &offsets, &pairs, &mut targets)?;
+    basic.build(&packed, code_width, &offsets, &pairs, &mut targets, None)?;
+    // Reusing immutable fixed pairs must preserve the original row stride,
+    // even when the largest requested partition is only a reordered subset.
+    let external = basic.pairs.as_ref().unwrap().clone();
+    let mut reused = vec![GradPairFixed::default(); total_bins];
+    basic.build(
+        &packed,
+        code_width,
+        &offsets,
+        &[],
+        &mut [(reordered_subset.as_slice(), reused.as_mut_slice())],
+        Some((&external, ROWS)),
+    )?;
+    assert!(basic.pairs.is_none());
     drop(targets);
+    assert_eq!(reused, subset_out);
 
     for (rows, actual, label) in [
         (all_rows.as_slice(), all_out.as_slice(), "all rows"),

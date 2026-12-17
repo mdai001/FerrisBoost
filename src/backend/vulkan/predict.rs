@@ -225,13 +225,7 @@ struct Queue {
 
 impl Queue {
     fn new(info: Info, key: &Key) -> Result<Self> {
-        let gpu = Gpu::new(info.index, None)?;
-        ensure!(
-            gpu.info.index == info.index
-                && gpu.info.name == info.name
-                && gpu.info.vendor_id == info.vendor_id,
-            "Vulkan device enumeration changed during prediction setup"
-        );
+        let gpu = Gpu::prediction(info)?;
         ensure!(
             gpu.max_threads >= LANES,
             "Vulkan prediction requires 64 lanes"
