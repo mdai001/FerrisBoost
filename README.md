@@ -19,7 +19,6 @@ XGBoost and its maintainers.
 - **Parquet training cache.** For large datasets, set `cache_budget_bytes` to limit the in-memory feature cache and `cache_path` to reuse it across runs. [Multi-file training](#multi-file-training) covers lists, directories and globs.
 - **[GPU acceleration without CUDA](#vulkan-training-and-prediction).** Experimental Vulkan support lets you train and predict on compatible AMD, Intel and NVIDIA GPUs on Linux and Windows. You can combine GPUs from different vendors on one machine.
 - **Column-first streaming GPU training.** CUDA and Vulkan can train on datasets larger than GPU memory. FerrisBoost keeps column blocks on the GPU as memory allows and streams the rest as needed. Each selected GPU must have room for at least one column block and its working buffers.
-- **Column sampling**. Set `colsample_bytree` to use a fraction of the features for each tree. This can reduce training work on wide tables.
 - **Input formats**. Use Parquet, CSV, CSV.gz, pandas, PyArrow or NumPy. Parquet is recommended for repeated training and prediction. File predictions can be written directly to Parquet.
 
 ## Performance vs XGBoost
