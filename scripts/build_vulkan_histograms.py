@@ -43,6 +43,10 @@ def variants():
 
     yield "sample_resident", source("sigmoid") + packed.replace(
         load, "bits = resident_pair(row)")
+
+    subgroup = source("sample_subgroup").replace(binding, source("sample_logistic"))
+    yield "sample_resident_subgroup", source("sigmoid") + subgroup.replace(
+        load, "bits = resident_pair(row)")
     # Numeric fits visit every row after each tree. Keep their original
     # route, including the resident update, free of category mask lookups.
     before, routes = source("traverse").split("// @category_route")
@@ -79,9 +83,19 @@ def variants():
     text = inject(header, "global", source("atomic64"))
     text += "struct Sample" + sample + source("merge64")
     batch = inject(batch, "planes", planes)
+
+    before_clear, rest = batch.split("        // @clear_begin\n")
+    full_clear, rest = rest.split("        // @clear_end\n")
+    between, rest = rest.split("        // @flush_begin\n")
+    serial_flush, after_flush = rest.split("\n        // @flush_end")
+    active_clear = source("batch2_active_clear")
+    parallel_flush = source("batch2_large_flush").rstrip("\n")
     for name, columns, lanes in (("batch", 4, 256), ("batch2", 2, 256), ("batch2_root", 2, 512)):
         # Emit literal dimensions so the original 256-lane programs stay byte-identical.
-        shader = inject(batch, "columns", f"const COLUMNS = {columns}u;")
+        clear = active_clear if name == "batch2" else full_clear
+        flush = parallel_flush if name == "batch2_root" else serial_flush
+        shader = inject(before_clear + clear + between + flush + after_flush,
+                        "columns", f"const COLUMNS = {columns}u;")
         # Larger tiles have more inactive lanes on uneven child frontiers.
         guard = "if all(pair == vec4<u32>(0u)) { return; }" if lanes == 512 else ""
         shader = inject(shader, "skip_zero", guard)

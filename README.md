@@ -4,7 +4,7 @@ FerrisBoost is a Rust-backed gradient-boosted tree library for large tabular
 datasets. Train directly from files or in-memory data with a Python API
 that uses familiar XGBoost parameter names.
 
-FerrisBoost 0.2.0 supports CPU, NVIDIA CUDA and **experimental Vulkan**
+FerrisBoost 0.2.1 supports CPU, NVIDIA CUDA and **experimental Vulkan**
 training and prediction. See the [Python API How-To](https://github.com/mdai001/FerrisBoost/blob/develop/documents/howto.md)
 for available devices and supported features.
 
@@ -24,27 +24,33 @@ XGBoost and its maintainers.
 
 ## Performance vs XGBoost
 
-**XGBoost CUDA = 1.0×** for each metric. Results for the 0.2.0rc1 development build are preliminary.
+**XGBoost CUDA = 1.0×** for each metric. We tested the FerrisBoost 0.2.1 Linux wheel.
 Each range spans HIGGS and Epsilon, with two runs per dataset. We divided
-each FerrisBoost 0.2.0rc1 measurement by the archived XGBoost 3.4.1 CUDA
-median for the same dataset. Lower time and memory ratios are better.
+each FerrisBoost measurement by the median of two XGBoost 3.4.1 CUDA
+runs on the same dataset. Lower time and memory ratios are better.
 
 **Vulkan stability testing is ongoing. Vulkan results are preliminary.**
 
 | GPU backend | Setup | Training | Setup + training | Peak host RAM | Active VRAM |
 |---|---:|---:|---:|---:|---:|
-| CUDA exact | 0.25–0.86× | 0.37–1.17× | 0.27–0.93× | 0.26–0.48× | 0.81–1.37× |
-| CUDA fast | 0.24–0.87× | 0.34–0.47× | 0.25–0.78× | 0.26–0.38× | 0.55–1.26× |
-| Vulkan exact (in development) | 0.26–0.89× | 0.46–0.77× | 0.29–0.87× | 0.27–0.42× | 0.47–0.77× |
+| CUDA Exact | 0.24–0.56× | 0.44–1.61× | 0.31–1.06× | 0.26–0.50× | 0.65–0.98× |
+| CUDA Fast | 0.24–0.51× | 0.42–0.58× | 0.30–0.54× | 0.27–0.39× | 0.67–0.95× |
+| Vulkan Exact (in development) | 0.26–0.53× | 0.44–0.56× | 0.31–0.54× | 0.27–0.48× | 0.58–0.72× |
 
-CUDA exact and Vulkan produced identical models and held-out predictions.
-Held-out accuracy was **0.999–1.000×** that of XGBoost CUDA.
+### GPU training modes
 
-Both benchmarks used the same Parquet splits, 100 rounds, depth 6 and
+- **CUDA Exact** (`device="cuda"`, `gpu_math="exact"`) is the default CUDA mode. Given the same data and settings, its model matches the FerrisBoost CPU model byte for byte.
+- **CUDA Fast** (`device="cuda"`, `gpu_math="fast"`) prioritizes training speed for supported objectives. Training is deterministic, but the model may differ from the FerrisBoost CPU model at the byte level.
+- **Vulkan Exact** (`device="vulkan"`, `gpu_math="exact"`) is the only Vulkan training mode. This experimental backend runs on compatible AMD, Intel and NVIDIA GPUs without CUDA.
+
+In these benchmarks, CUDA Exact and Vulkan Exact produced identical models and held-out predictions.
+Held-out accuracy was **0.999–1.004×** that of XGBoost CUDA.
+
+Both benchmarks used the same Parquet splits, 500 rounds, depth 6 and
 255 bins. Setup covers data preparation, including matrix creation for XGBoost.
 Training includes deferred GPU initialization and excludes setup and prediction.
 
-**Vulkan Fast** did not deliver consistent speedups. FerrisBoost 0.2.0 supports Vulkan Exact only.
+**Vulkan Fast** did not deliver consistent speedups. Vulkan training supports Exact mode only.
 
 ## Install
 
@@ -54,7 +60,8 @@ Install the portable wheel from [PyPI](https://pypi.org/project/ferrisboost/). W
 pip install ferrisboost
 ```
 
-The examples target FerrisBoost 0.2.0.
+These examples target FerrisBoost 0.2.1, which requires NumPy 1.22 or later.
+NumPy 2.x is supported.
 On CPUs that support x86-64-v3, you can choose the optimized distribution
 instead. Both packages provide the same `ferrisboost` import and model format.
 Install only one of them in each environment.
@@ -149,7 +156,7 @@ model = fb.train(
 - **`device`** selects one CUDA GPU with `"cuda"` or `"cuda:N"`.
 - **`gpu_memory_budget`** sets the training budget in bytes. By default, CUDA uses available GPU memory with safety headroom.
 - **`colsample_bytree`** selects a deterministic subset of features for each tree.
-- **`gpu_math`** defaults to `"exact"`. Only CUDA supports `"fast"` for eligible objectives. Fast mode is deterministic but can produce different model bytes from CPU training.
+- **`gpu_math`** defaults to `"exact"` on CUDA and Vulkan. Only CUDA supports `"fast"` for eligible objectives. See [GPU training modes](#gpu-training-modes).
 - **`grow_policy`**: `depthwise` is the default. `lossguide` splits the highest-gain eligible leaf, and `symmetric` applies one shared split per level. [Tree growth parameters](https://github.com/mdai001/FerrisBoost/blob/develop/documents/howto.md#tree-growth-and-feature-interactions).
 - **`nthread`**: `0` selects available physical CPU parallelism.
 - **Prediction CPU threads**: `model.predict(..., predict_threads=0)` uses process-aware automatic CPU parallelism independently of training `nthread`; a positive value overrides it.
@@ -157,8 +164,9 @@ model = fb.train(
 
 **Automatic GPU planning.** FerrisBoost adapts CUDA and Vulkan training to
 the dataset and available GPU memory. Leave the defaults in place or set
-`gpu_memory_budget` to limit training buffers per GPU. See the
-[GPU options](https://github.com/mdai001/FerrisBoost/blob/develop/documents/howto.md#vulkan-training-and-gpu-prediction).
+`gpu_memory_budget` to limit training buffers per GPU. Driver allocations
+can raise total GPU memory use above this budget. See the
+[GPU options](https://github.com/mdai001/FerrisBoost/blob/develop/documents/howto.md#train-on-gpu).
 
 ### Vulkan training and prediction
 
@@ -170,9 +178,11 @@ contains a name and the selectors available for that GPU, for example
 `"cuda:0"` and `"vulkan:1"`. A missing selector is `None`.
 Use `fb.vulkan_devices()` for the Vulkan adapter indices and types.
 
-The `"vulkan"` selector prefers one discrete GPU. Select a specific adapter
-with `"vulkan:N"` or combine GPUs from different vendors on the same host
-with a selector such as `"vulkan:0,1"`. CUDA and Vulkan indices can differ.
+The `"vulkan"` selector prefers a discrete GPU. Otherwise it selects the
+first compatible compute adapter, which can be a software device. To choose
+a GPU explicitly, use a `"vulkan:N"` selector from `fb.list_gpus()`. You can
+combine GPUs from different vendors on the same host with a selector such
+as `"vulkan:0,1"`. CUDA and Vulkan indices can differ.
 
 ```python
 import ferrisboost as fb
@@ -199,8 +209,9 @@ their configured device for `predict`, `predict_proba` where available, and
   many categories. Fast mode is CUDA-only. A separate Vulkan Fast mode
   did not deliver consistent performance gains across workloads.
 - **GPU options.** Leave `device_quantize` unset for automatic selection.
-  Set it to `True` to require gradient quantization on every selected GPU.
-  Each GPU has its own `gpu_memory_budget`.
+  Set it to `True` to require GPU quantization of gradients and Hessians.
+  Each selected GPU needs double-precision shader support (FP64) for this
+  option and has its own `gpu_memory_budget`.
 - **Repeated fits.** Use `with fb.vulkan_training_session():` for independent
   fits on one GPU. Use `init_model` to continue training an existing model.
 - **Prediction.** Request scores, raw margins, leaf indices, exact or
@@ -297,7 +308,9 @@ importance = model.get_score()
 contributions = model.predict(table, pred_contribs=True)
 ```
 
-For scikit-learn pipelines, use `FerrisBoostClassifier`, `FerrisBoostRegressor` and `FerrisBoostRanker`, which provide familiar scikit-learn interfaces.
+For scikit-learn pipelines, install scikit-learn separately with
+`python -m pip install scikit-learn`. Use `FerrisBoostClassifier`,
+`FerrisBoostRegressor` or `FerrisBoostRanker` in your pipeline.
 
 ### XGBoost Interchange
 
@@ -355,6 +368,12 @@ logging, [GPU training](https://github.com/mdai001/FerrisBoost/blob/develop/docu
 ## Changelog
 
 See the [Python API How-To](https://github.com/mdai001/FerrisBoost/blob/develop/documents/howto.md) for details.
+
+### 0.2.1
+
+- Substantially reduced Vulkan Exact training time on HIGGS compared with 0.2.0 in our [500-round benchmarks](#performance-vs-xgboost).
+- Improved the stability of experimental Vulkan training under tight GPU memory budgets and reduced GPU memory use on wide datasets.
+- Updated dependencies and raised the minimum NumPy version to 1.22. NumPy 2.x is supported. We tested NumPy 1.22.0 on Python 3.9 and NumPy 2.6.0 on Python 3.13.
 
 ### 0.2.0
 

@@ -196,7 +196,8 @@ fn clear_bin(node: u32, bin: u32, size: u32, stripe_end: u32) {
     }
     let count = metadata.data[node * 8u + 1u];
     if metadata.prefix[3] == 1u && count > 0u && count <= 1024u { return; }
-    clear_bins[node * size + bin] = Pair(0u);
+    let slot = select(node, node / 2u, metadata.prefix[7] == 3u);
+    clear_bins[slot * size + bin] = Pair(0u);
 }
 
 @compute @workgroup_size(64)

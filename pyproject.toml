@@ -24,7 +24,7 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 dynamic = ["version"]
-dependencies = ["numpy>=1.21"]
+dependencies = ["numpy>=1.22"]
 
 [project.optional-dependencies]
 # Compatibility for existing installs of ferrisboost[vulkan].

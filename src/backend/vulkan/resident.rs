@@ -29,7 +29,7 @@ fn rule_allocation_limit_includes_unsampled_blocks() {
 pub(crate) mod stream;
 mod traverse;
 
-use super::gpu::{optional_allocation, Buffer, Command, Gpu, Program};
+use super::gpu::{optional_allocation, Buffer, Command, Gpu, HistogramFallback, Program};
 use crate::types::GradPairFixed;
 use anyhow::{ensure, Context, Result};
 use bytemuck::{cast_slice, cast_slice_mut};
@@ -94,6 +94,12 @@ struct Stats {
     skipped_hist_bytes: usize,
     chained: usize,
     traversals: usize,
+    histogram_growths: usize,
+    histogram_bindings_retired: usize,
+    histogram_reuses: usize,
+    terminal_compact_blocks: usize,
+    terminal_compact_bytes: usize,
+    terminal_full_bank_grows: usize,
 }
 
 impl Drop for Engine {
@@ -102,6 +108,14 @@ impl Drop for Engine {
             let s = &self.stats;
             self.scheduler.report();
             eprintln!("vk_profile chained_levels={}", s.chained);
+            eprintln!(
+                "vk_profile terminal_compact_blocks={} terminal_compact_bytes={} terminal_full_bank_grows={}",
+                s.terminal_compact_blocks, s.terminal_compact_bytes, s.terminal_full_bank_grows
+            );
+            eprintln!(
+                "vk_profile histogram_growths={} histogram_bindings_retired={} histogram_reuses={}",
+                s.histogram_growths, s.histogram_bindings_retired, s.histogram_reuses
+            );
             eprintln!(
                 "vk_profile traffic skipped_hist_bytes={}",
                 s.skipped_hist_bytes
@@ -116,7 +130,7 @@ impl Drop for Engine {
             eprintln!(
                 "vk_profile resident_blocks={} bins_bytes={} hist_bytes={} meta_bytes={} winners_bytes={} rows_bytes={} pairs_bytes={} external_pairs={}",
                 self.blocks.len(), sum(|b| b.bins.size),
-                sum(|b| b.hist[0].size + b.hist[1].size),
+                sum(|b| b.hist.as_ref().map_or(0, |banks| banks[0].size + banks[1].size)),
                 sum(|b| b.layout.size + b.meta.size), sum(|b| b.winners.size),
                 self.arena.as_ref().map_or(0, |a| a.rows.size + a.counts.size + a.partition.as_ref().map_or(0, |p| p.size)),
                 self.pairs.as_ref().map_or(0, |p| p.size), self.external
@@ -297,6 +311,60 @@ impl Engine {
         })
     }
 
+    pub(super) fn reserve_sampled_histograms(
+        &mut self,
+        rows: usize,
+        selected: &[(usize, usize, (usize, usize), &[u32])],
+    ) -> Result<bool> {
+        self.ensure_arena(rows)?;
+        for &(id, width, cache, offsets) in selected {
+            let bins = offsets.last().copied().context("missing sampled histogram offsets")? as usize;
+            let histogram_frontier =
+                reserve_frontier(&self.gpu, self.max_depth, self.frontier, width, offsets);
+            let mut shape = Shape::new(&self.gpu, rows, width, cache.0, Some(cache), bins, self.frontier)?;
+            shape.hist = histogram_sizes(&self.gpu, bins, histogram_frontier)?;
+            if self.blocks.get(&id).is_none_or(|b| !b.storage_fits(&shape)) {
+                self.traversal = None;
+                self.blocks.remove(&id);
+                let Some(block) = optional_allocation(Block::new(&self.gpu, &shape))? else {
+                    return Ok(false);
+                };
+                self.blocks.insert(id, block);
+                continue;
+            }
+            let block = self.blocks.get_mut(&id).unwrap();
+            if block.histogram_fits(&shape) {
+                self.stats.histogram_reuses += 1;
+                continue;
+            }
+            ensure!(block.pending.is_none(), "cannot grow a deferred Vulkan histogram");
+            // All prior work has completed on this worker. Retire descriptors
+            // before dropping the old banks so peak never includes both sets.
+            self.stats.histogram_bindings_retired += block.retire_histograms();
+            let (preferred, minimum) = growth_sizes(&self.gpu, bins, cache.1, histogram_frontier)?;
+            let banks = if preferred != minimum {
+                optional_allocation(allocate_histograms(&self.gpu, preferred))?
+            } else {
+                None
+            };
+            block.hist = match banks {
+                Some(banks) => Some(banks),
+                None => {
+                    let exact = optional_allocation(allocate_histograms(&self.gpu, minimum))?;
+                    if preferred != minimum && exact.is_some() {
+                        self.gpu.warn_histogram_fallback(HistogramFallback::ExactCapacity);
+                    }
+                    exact
+                }
+            };
+            if block.hist.is_none() {
+                return Ok(false);
+            }
+            self.stats.histogram_growths += 1;
+        }
+        Ok(true)
+    }
+
     pub(super) fn root_target(&mut self, nrows: usize) -> Result<(Buffer, usize)> {
         self.ensure_arena(nrows)?;
         let arena = self.arena.as_ref().unwrap();
@@ -407,7 +475,11 @@ impl Engine {
         let count = level.nodes.len();
         let parity = level.depth & 1;
         ensure!(
-            count > 0 && count <= self.frontier[parity] && level.totals.len() == count,
+            level.depth < self.max_depth.max(1)
+                && count > 0
+                && count <= 1usize << level.depth
+                && count <= self.frontier[parity]
+                && level.totals.len() == count,
             "invalid Vulkan level frontier"
         );
         let previous = self.blocks.get(&id);
@@ -435,8 +507,14 @@ impl Engine {
         };
         let source = validate_rows(arena, &level, parent_count)?;
         if level.depth == 0 {
-            let shape = Shape::root(&self.gpu, &level, arena.nrows, self.frontier)?;
-            if previous.is_none_or(|b| !b.fits(&shape)) {
+            let mut shape = Shape::root(&self.gpu, &level, arena.nrows, self.frontier, rules.is_some())?;
+            if rules.is_none() && level.cache_shape.is_some() {
+                let histogram_frontier =
+                    reserve_frontier(&self.gpu, self.max_depth, self.frontier, level.width, level.offsets);
+                let bins = level.offsets.last().copied().context("missing root histogram offsets")?;
+                shape.hist = histogram_sizes(&self.gpu, bins as usize, histogram_frontier)?;
+            }
+            if previous.is_none_or(|b| !b.storage_fits(&shape)) {
                 // Retire commands and allocations before requesting their replacements.
                 self.traversal = None;
                 self.staging = [None, None];
@@ -444,6 +522,11 @@ impl Engine {
                 self.blocks.insert(id, Block::new(&self.gpu, &shape)?);
             }
             let block = self.blocks.get_mut(&id).unwrap();
+            // Plans with no stable cache identity reserve from this root.
+            if !block.histogram_fits(&shape) {
+                block.retire_histograms();
+                block.hist = Some(allocate_histograms(&self.gpu, shape.hist)?);
+            }
             block.bucket = if rules.is_none()
                 && self.frontier[0].max(self.frontier[1]) >= 8
                 && self.gpu.score_threads >= 128
@@ -540,7 +623,19 @@ impl Engine {
             ));
         }
         let terminal = self.external && level.depth + 1 == self.max_depth;
-        block.metadata(&self.gpu, arena.nrows, &level, source, hist, terminal)?;
+        let bucket = block.bucket.and_then(|b| b.frontier(count));
+        let (variant, tune) = self.programs.scoring.select(block.base_variant, bucket);
+        let compact = terminal
+            && rules.is_none()
+            && block.cache.is_some()
+            && tune.is_none()
+            && terminal_compact_route(hist, block.base_variant, variant)
+            && paired_terminal_nodes(level.nodes);
+        if terminal {
+            block.check_logical_level_storage(&self.gpu, arena.nrows, count)?;
+            block.ensure_terminal_bank(&self.gpu, parity, count, compact, &mut self.stats)?;
+        }
+        block.metadata(&self.gpu, arena.nrows, &level, source, hist, terminal, compact)?;
         if let Some(spec) = rules {
             let bindings = block.bindings(pairs, arena, parity);
             let mut cmd = self.gpu.command()?;
@@ -558,8 +653,6 @@ impl Engine {
             self.stats.levels += 1;
             return Ok(out);
         }
-        let bucket = block.bucket.and_then(|b| b.frontier(count));
-        let (variant, tune) = self.programs.scoring.select(block.base_variant, bucket);
         if terminal
             && block.cache.is_some()
             && matches!(
@@ -739,6 +832,18 @@ impl Engine {
                     ));
                 }
             }
+            let (variant, tune) = self
+                .programs
+                .scoring
+                .select(b.base_variant, b.bucket.and_then(|x| x.frontier(count)));
+            // Frontier preparation always emits two adjacent logical children.
+            // Only the selected dense scorer may read their shared physical slot.
+            let compact = terminal && tune.is_none() && terminal_compact_route(hist, b.base_variant, variant);
+            if terminal {
+                b.check_logical_level_storage(&self.gpu, arena.nrows, count)?;
+                b.ensure_terminal_bank(&self.gpu, parity, count, compact, &mut self.stats)?;
+            }
+            input[tail_words - 2] = if compact { 3 } else if terminal { 2 } else { 1 };
             input[tail_words - 1] = hist.groups(offsets);
             // The fourth job word is private to frontier preparation.
             // Each column block may use a different row tile.
@@ -771,7 +876,7 @@ impl Engine {
                         }) {
                             b.prepare[slot] = optional_allocation(record(
                                 p,
-                                &[&b.meta, &arena.rows, &b.hist[parity]],
+                                &[&b.meta, &arena.rows, &b.hist.as_ref().context("missing histogram reservation")?[parity]],
                             ))?;
                         }
                     }
@@ -793,10 +898,6 @@ impl Engine {
                 };
                 b.prepare[0] = Some(cmd);
             }
-            let (variant, tune) = self
-                .programs
-                .scoring
-                .select(b.base_variant, b.bucket.and_then(|x| x.frontier(count)));
             if terminal
                 && matches!(
                     variant,
@@ -1056,7 +1157,9 @@ struct Shape {
 }
 
 impl Shape {
-    fn root(gpu: &Gpu, level: &Level<'_>, rows: usize, frontier: [usize; 2]) -> Result<Self> {
+    fn root(
+        gpu: &Gpu, level: &Level<'_>, rows: usize, frontier: [usize; 2], rules: bool,
+    ) -> Result<Self> {
         let width = level.width;
         ensure!(matches!(width, 1 | 2), "invalid Vulkan bin width");
         let stride = rows * width;
@@ -1094,9 +1197,25 @@ impl Shape {
             (level.cache_shape.is_none() || capacity == physical) && total >= bins,
             "invalid Vulkan physical cache shape"
         );
+        Self::new(
+            gpu, rows, width, capacity, level.cache_shape, if rules { total } else { bins }, frontier,
+        ).map(|mut shape| {
+            if level.selected.is_some() && level.cache_shape.is_none() {
+                shape.local = false;
+            }
+            shape
+        })
+    }
+
+    fn new(
+        gpu: &Gpu, rows: usize, width: usize, capacity: usize, cache: Option<(usize, usize)>,
+        bins: usize, frontier: [usize; 2],
+    ) -> Result<Self> {
+        let stride = rows * width;
         let peak = frontier[0].max(frontier[1]);
+        let (meta, winners) = logical_level_storage(gpu.max_range, rows, capacity, peak)?;
         let columns = storage(gpu, capacity, stride)?;
-        let words = if level.cache_shape.is_some() {
+        let words = if cache.is_some() {
             2 * capacity + 1
         } else {
             capacity + 1
@@ -1105,23 +1224,13 @@ impl Shape {
             stride,
             columns,
             offsets: storage(gpu, words, 4)?,
-            meta: storage(
-                gpu,
-                usize::try_from(crate::train::resident_metadata_bytes(
-                    rows as u128,
-                    peak as u128,
-                ))?,
-                1,
-            )?,
-            hist: [
-                storage(gpu, total, frontier[0] * 16)?,
-                storage(gpu, total, frontier[1] * 16)?,
-            ],
-            winners: storage(gpu, peak, (capacity.min(512) + 1) * 64)?,
-            cache: level.cache_shape,
+            meta,
+            hist: histogram_sizes(gpu, bins, frontier)?,
+            winners,
+            cache,
             // A compact byte block has no stable feature IDs, but its
             // contiguous columns can still live on the GPU for this tree.
-            local: (level.cache_shape.is_some() || (width == 1 && level.selected.is_none()))
+            local: (cache.is_some() || width == 1)
                 && !gpu.mapped_columns
                 && stride % 4 == 0,
         })
@@ -1175,11 +1284,88 @@ fn complete_bytes(level: &Level<'_>, stride: usize, maxima: &mut [Option<u16>]) 
         .all(|(slot, w)| u32::from(maxima[slot].unwrap()) < w[1] - w[0])
 }
 
+fn logical_level_storage(
+    range: usize, rows: usize, columns: usize, logical_nodes: usize,
+) -> Result<(usize, usize)> {
+    let meta = usize::try_from(crate::train::resident_metadata_bytes(rows as u128, logical_nodes as u128))?;
+    let winners = storage_size(range, logical_nodes, (columns.min(512) + 1) * 64)?;
+    Ok((storage_size(range, meta, 1)?, winners))
+}
+
+fn reserve_frontier(
+    gpu: &Gpu, depth: usize, frontier: [usize; 2], width: usize, offsets: &[u32],
+) -> [usize; 2] {
+    terminal_histogram_frontier(
+        depth, frontier, width, offsets, gpu.atomic64 && gpu.score_threads >= 128,
+    )
+}
+
+fn terminal_histogram_frontier(
+    depth: usize, mut frontier: [usize; 2], width: usize, offsets: &[u32], capable: bool,
+) -> [usize; 2] {
+    // Mirror the resident Paired128 root's shape check. Missing bins and
+    // pipeline capability are resolved through the normal root selection.
+    if depth >= 2
+        && width == 1
+        && capable
+        && offsets.len() > 513
+        && offsets.windows(2).any(|w| w[1] - w[0] > 128)
+    {
+        let terminal = (depth - 1) & 1;
+        frontier[terminal] = frontier[terminal].min(frontier[1 - terminal]);
+    }
+    frontier
+}
+
+fn terminal_compact_route(hist: Histogram, base: Variant, variant: Variant) -> bool {
+    base == Variant::Paired128 && variant == Variant::Paired128
+        && matches!(hist, Histogram::Narrow(narrow::Mode::Batch | narrow::Mode::Batch2 | narrow::Mode::Batch2Large))
+}
+
+fn paired_terminal_nodes(nodes: &[[u32; 4]]) -> bool {
+    !nodes.is_empty() && nodes.len() % 2 == 0
+        && nodes.chunks_exact(2).enumerate().all(|(pair, children)| {
+            let left = children[0];
+            let right = children[1];
+            let index = (2 * pair) as u32;
+            (left[2] == u32::MAX && right[2] != u32::MAX && right[3] == index && right[..2] == [0, 0])
+                || (right[2] == u32::MAX && left[2] != u32::MAX && left[3] == index + 1 && left[..2] == [0, 0])
+        })
+}
+
+fn histogram_sizes(gpu: &Gpu, bins: usize, frontier: [usize; 2]) -> Result<[usize; 2]> {
+    let size = |nodes| {
+        let bytes = crate::train::resident_histogram_bytes(bins as u128, nodes as u128);
+        storage(gpu, usize::try_from(bytes)?, 1)
+    };
+    Ok([size(frontier[0])?, size(frontier[1])?])
+}
+
+fn growth_sizes(
+    gpu: &Gpu, bins: usize, limit: usize, frontier: [usize; 2],
+) -> Result<([usize; 2], [usize; 2])> {
+    let minimum = histogram_sizes(gpu, bins, frontier)?;
+    // Modest headroom amortizes changing masks without committing the
+    // physical maximum. Mandatory needs always get priority over slack.
+    let rounded = bins.saturating_add(bins.div_ceil(16)).min(limit);
+    let preferred = histogram_sizes(gpu, rounded, frontier)?;
+    let chosen = if preferred.iter().sum::<usize>() <= gpu.spare_bytes() {
+        preferred
+    } else {
+        minimum
+    };
+    Ok((chosen, minimum))
+}
+
+fn allocate_histograms(gpu: &Gpu, bytes: [usize; 2]) -> Result<[Buffer; 2]> {
+    Ok([gpu.buffer(bytes[0], true, false)?, gpu.buffer(bytes[1], true, false)?])
+}
+
 struct Block {
     bins: Buffer,
     layout: Buffer,
     meta: Buffer,
-    hist: [Buffer; 2],
+    hist: Option<[Buffer; 2]>,
     winners: Buffer,
     offsets: Vec<u32>,
     wide_batch: Option<WideBatch>,
@@ -1216,12 +1402,15 @@ impl Block {
         };
         let (bins, local) = match local {
             Some(buffer) => (buffer, true),
-            None => (gpu.mapped_bins(shape.columns)?, false),
+            None => {
+                let mapped = gpu.mapped_bins(shape.columns)?;
+                if shape.local {
+                    gpu.warn_histogram_fallback(HistogramFallback::MappedColumns);
+                }
+                (mapped, false)
+            }
         };
-        let hist = [
-            gpu.buffer(shape.hist[0], true, false)?,
-            gpu.buffer(shape.hist[1], true, false)?,
-        ];
+        let hist = allocate_histograms(gpu, shape.hist)?;
         Self::with_storage(gpu, shape, bins, local, hist)
     }
     fn with_storage(
@@ -1235,7 +1424,7 @@ impl Block {
             bins,
             layout: gpu.buffer(shape.offsets, false, false)?,
             meta: gpu.buffer(shape.meta, false, false)?,
-            hist,
+            hist: Some(hist),
             winners: gpu.buffer(shape.winners, false, true)?,
             offsets: Vec::new(),
             wide_batch: None,
@@ -1257,15 +1446,100 @@ impl Block {
         })
     }
 
-    fn fits(&self, shape: &Shape) -> bool {
+    fn storage_fits(&self, shape: &Shape) -> bool {
         self.cache == shape.cache
             && (!self.local || shape.local)
             && self.bins.size >= shape.columns
             && self.layout.size >= shape.offsets
             && self.meta.size >= shape.meta
-            && self.hist[0].size >= shape.hist[0]
-            && self.hist[1].size >= shape.hist[1]
             && self.winners.size >= shape.winners
+    }
+
+    fn histogram_fits(&self, shape: &Shape) -> bool {
+        self.hist.as_ref().is_some_and(|banks| {
+            banks[0].size >= shape.hist[0] && banks[1].size >= shape.hist[1]
+        })
+    }
+
+    fn retire_histograms(&mut self) -> usize {
+        let retired = self.retire_histogram_bindings();
+        self.hist = None;
+        retired
+    }
+
+    fn check_logical_level_storage(&self, gpu: &Gpu, rows: usize, count: usize) -> Result<()> {
+        let columns = self.offsets.len().checked_sub(1).context("missing level offsets")?;
+        let (meta, winners) = logical_level_storage(gpu.max_range, rows, columns, count)?;
+        ensure!(self.meta.size >= meta && self.winners.size >= winners,
+            "resident Vulkan terminal logical buffers are undersized");
+        Ok(())
+    }
+
+    fn ensure_terminal_bank(
+        &mut self,
+        gpu: &Gpu,
+        parity: usize,
+        count: usize,
+        compact: bool,
+        stats: &mut Stats,
+    ) -> Result<()> {
+        let bins = self.offsets.last().copied().context("missing terminal offsets")? as usize;
+        ensure!(
+            count > 0 && (!compact || count >= 2 && count % 2 == 0),
+            "invalid Vulkan terminal histogram slot count"
+        );
+        let slots = if compact { count / 2 } else { count };
+        let per_slot = storage(gpu, bins, 16)?;
+        let bytes = storage(gpu, slots, bins * 16)?;
+        if compact {
+            stats.terminal_compact_blocks += 1;
+            stats.terminal_compact_bytes += (count - slots) * per_slot;
+        }
+        if self.hist.as_ref().context("missing terminal histogram banks")?[parity].size >= bytes {
+            return Ok(());
+        }
+        ensure!(!compact && self.pending.is_none(), "invalid terminal histogram reservation");
+        // No earlier level needs this bank again. The other bank is the live
+        // parent generation, so keep the allocation and data exactly in place.
+        // Complete submissions are fenced before either terminal entry point.
+        stats.histogram_bindings_retired += self.retire_histogram_bindings();
+        let [first, second] = self.hist.take().unwrap();
+        let (current, parent) = if parity == 0 { (first, second) } else { (second, first) };
+        drop(current);
+        let full = gpu.buffer(bytes, true, false).context("restore full terminal histogram bank")?;
+        self.hist = Some(if parity == 0 { [full, parent] } else { [parent, full] });
+        gpu.warn_histogram_fallback(HistogramFallback::FullTerminal);
+        stats.terminal_full_bank_grows += 1;
+        Ok(())
+    }
+
+    fn retire_histogram_bindings(&mut self) -> usize {
+        let retired = self.commands.len()
+            + self.stripes.len()
+            + self.prepare.iter().flatten().count()
+            + self.partitions.iter().flatten().count();
+        self.commands.clear();
+        self.stripes.clear();
+        self.prepare = Default::default();
+        self.partitions = Default::default();
+        retired
+    }
+
+    // The shader expects logical offsets followed by the current physical
+    // slots. Reuse the offsets allocation for one contiguous mapped write.
+    fn write_layout(
+        &mut self,
+        offsets: &[u32],
+        slots: impl ExactSizeIterator<Item = u32>,
+    ) -> Result<()> {
+        self.offsets.clear();
+        self.offsets.reserve(offsets.len() + slots.len());
+        self.offsets.extend_from_slice(offsets);
+        self.offsets.extend(slots);
+        let result = self.layout.write(0, cast_slice(&self.offsets));
+        // Parent validation and scheduling consume only the logical offsets.
+        self.offsets.truncate(offsets.len());
+        result
     }
 
     fn upload(
@@ -1282,9 +1556,12 @@ impl Block {
         let physical = |i: usize| level.selected.map_or(i, |s| s[i]);
         let column = |slot: usize| &data[slot * stride..(slot + 1) * stride];
         self.width = level.width;
-        self.offsets.clear();
-        self.offsets.extend_from_slice(level.offsets);
-        self.layout.write(0, cast_slice(level.offsets))?;
+        let slots = (0..features).map(physical);
+        if self.cache.is_some() {
+            self.write_layout(level.offsets, slots.clone().map(|s| s as u32))?;
+        } else {
+            self.write_layout(level.offsets, std::iter::empty())?;
+        }
         self.misses = features;
         if !self.local {
             *scratch = [None, None];
@@ -1302,16 +1579,8 @@ impl Block {
 
         // Logical bin offsets always precede the slot table. Only the column
         // loads use physical indexing, including the later partition pass.
-        let mut slots: Vec<u32> = Vec::new();
         let missing: Vec<_> = if self.cache.is_some() {
-            slots.extend((0..features).map(|i| physical(i) as u32));
-            self.layout
-                .write(level.offsets.len() * 4, cast_slice(&slots))?;
-            slots
-                .iter()
-                .map(|&s| s as usize)
-                .filter(|&s| !self.present[s])
-                .collect()
+            slots.clone().filter(|&s| !self.present[s]).collect()
         } else {
             // The compact source already carries exactly the sampled columns,
             // in histogram order. Never reuse their identity across trees.
@@ -1413,20 +1682,16 @@ impl Block {
         // every selected physical column is complete, caching the maximum
         // once per immutable slot even across changes in sample order.
         if let Some(Bucket::Wide { dense, .. }) = &mut self.bucket {
-            *dense = slots
-                .iter()
-                .zip(level.offsets.windows(2))
-                .all(|(&slot, w)| {
-                    let slot = slot as usize;
-                    let max = self.max_code[slot].get_or_insert_with(|| {
-                        column(slot)
-                            .chunks_exact(2)
-                            .map(|b| u16::from_le_bytes([b[0], b[1]]))
-                            .max()
-                            .unwrap()
-                    });
-                    u32::from(*max) < w[1] - w[0]
+            *dense = slots.zip(level.offsets.windows(2)).all(|(slot, w)| {
+                let max = self.max_code[slot].get_or_insert_with(|| {
+                    column(slot)
+                        .chunks_exact(2)
+                        .map(|b| u16::from_le_bytes([b[0], b[1]]))
+                        .max()
+                        .unwrap()
                 });
+                u32::from(*max) < w[1] - w[0]
+            });
         }
         Ok(())
     }
@@ -1437,13 +1702,14 @@ impl Block {
         arena: &'a Arena,
         parity: usize,
     ) -> [&'a Buffer; BINDINGS] {
+        let hist = self.hist.as_ref().expect("reserved histogram banks");
         [
             &self.bins,
             &self.layout,
             pairs,
             &self.meta,
-            &self.hist[parity],
-            &self.hist[1 - parity],
+            &hist[parity],
+            &hist[1 - parity],
             &self.winners,
             &arena.rows,
         ]
@@ -1458,6 +1724,7 @@ impl Block {
         source: usize,
         hist: Histogram,
         terminal: bool,
+        compact: bool,
     ) -> Result<()> {
         let count = level.nodes.len();
         let features = level.offsets.len() - 1;
@@ -1506,7 +1773,9 @@ impl Block {
             // Nonzero selects physical slots. On the last level, dense
             // scoring can consume the parent difference without saving it.
             if self.cache.is_some() {
-                if terminal {
+                if compact {
+                    3
+                } else if terminal {
                     2
                 } else {
                     1
@@ -2016,7 +2285,7 @@ fn double_buffered_upload_preserves_resampled_columns() -> Result<()> {
             inv_scales: [1.; 2],
             params: [0.; 3],
         };
-        let mut shape = Shape::root(&gpu, &level, ROWS, [1, 1])?;
+        let mut shape = Shape::root(&gpu, &level, ROWS, [1, 1], true)?;
         shape.local = true;
         if cache.is_none() {
             let block = Block::new(&gpu, &shape)?;
@@ -2025,7 +2294,7 @@ fn double_buffered_upload_preserves_resampled_columns() -> Result<()> {
             cache = Some(block);
         }
         let block = cache.as_mut().unwrap();
-        assert!(block.fits(&shape));
+        assert!(block.storage_fits(&shape) && block.histogram_fits(&shape));
         let before = stats.uploads;
         block.upload(&gpu, &level, &shape, &mut stats, &mut staging)?;
         assert_eq!(block.misses, misses, "round {round}");
@@ -2090,4 +2359,98 @@ fn complete_bytes_checks_resampled_slots_and_logical_widths() {
     assert!(check(&[0, 2], &[0, 3, 8]));
     assert!(!check(&[0, 2], &[0, 3, 7]));
     assert_eq!(maxima, [Some(2), Some(255), Some(4)]);
+}
+
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn sampled_histogram_growth_keeps_column_identity() -> Result<()> {
+    let gpu = Gpu::new(0, None)?;
+    let mut engine = Engine::new(gpu, 6, 0)?;
+    let cache = (8, 2000);
+    assert!(engine.reserve_sampled_histograms(64, &[(0, 1, cache, &[0, 170, 340, 513])])?);
+    let block = &mut engine.blocks.get_mut(&0).unwrap();
+    block.present[3] = true;
+    block.max_code[3] = Some(117);
+    let columns = block.bins.clone();
+    assert!(engine.reserve_sampled_histograms(64, &[(0, 1, cache, &[0, 250, 500, 750, 997])])?);
+    let block = &engine.blocks[&0];
+    assert!(columns.same(&block.bins));
+    assert!(block.present[3]);
+    assert_eq!(block.max_code[3], Some(117));
+    assert_eq!(engine.stats.histogram_growths, 1);
+    assert!(engine.reserve_sampled_histograms(64, &[(0, 1, cache, &[0, 235, 470, 700])])?);
+    assert_eq!(engine.stats.histogram_reuses, 1);
+    Ok(())
+}
+
+#[test]
+fn terminal_sibling_slots_preserve_logical_children() {
+    const SCANNED: [u32; 4] = [0, 0, u32::MAX, u32::MAX];
+    let pairs = [SCANNED, [0, 0, 9, 0], [0, 0, 7, 3], SCANNED];
+    assert!(paired_terminal_nodes(&pairs));
+    let mut bad = pairs;
+    bad[1][3] = 3;
+    assert!(!paired_terminal_nodes(&bad));
+    assert!(!paired_terminal_nodes(&[SCANNED, SCANNED]));
+    assert!(!paired_terminal_nodes(&pairs[..3]));
+    assert!(!paired_terminal_nodes(&[]));
+    let mut bad_rows = pairs;
+    bad_rows[1][1] = 1;
+    assert!(!paired_terminal_nodes(&bad_rows));
+}
+
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn terminal_full_bank_restoration_preserves_parent() -> Result<()> {
+    let gpu = Gpu::new(0, None)?;
+    let mut shape = Shape::new(&gpu, 64, 1, 2, Some((2, 300)), 300, [2, 4])?;
+    shape.hist = histogram_sizes(&gpu, 300, [2, 2])?;
+    let mut block = Block::new(&gpu, &shape)?;
+    block.offsets = vec![0, 150, 300];
+    assert!(block.check_logical_level_storage(&gpu, 64, 4).is_ok());
+    block.present[1] = true;
+    let columns = block.bins.clone();
+    let parent = block.hist.as_ref().unwrap()[0].clone();
+    let mut stats = Stats::default();
+    block.ensure_terminal_bank(&gpu, 1, 4, true, &mut stats)?;
+    assert_eq!(block.hist.as_ref().unwrap()[1].size, 2 * 300 * 16);
+    block.ensure_terminal_bank(&gpu, 1, 4, false, &mut stats)?;
+    let banks = block.hist.as_ref().unwrap();
+    assert!(banks[0].same(&parent));
+    assert_eq!(banks[1].size, 4 * 300 * 16);
+    assert!(block.bins.same(&columns) && block.present[1]);
+    assert_eq!(stats.terminal_full_bank_grows, 1);
+    // A second block can restore its bank in the same fit. Warn only once.
+    let mut other = Block::new(&gpu, &shape)?;
+    other.offsets = block.offsets.clone();
+    other.ensure_terminal_bank(&gpu, 1, 4, false, &mut stats)?;
+    assert_eq!(stats.terminal_full_bank_grows, 2);
+    Ok(())
+}
+
+#[test]
+fn terminal_logical_frontier_keeps_winner_and_metadata_capacity() -> Result<()> {
+    let offsets: Vec<_> = (0..=637).map(|col| col * 255).collect();
+    let range = 1 << 28;
+    for (depth, logical, expected) in [
+        (6, [16, 32], [16, 16]), (5, [16, 8], [8, 8]),
+        (6, [16, 17], [16, 16]), (5, [9, 8], [8, 8]), (6, [7, 7], [7, 7]),
+    ] {
+        let physical = terminal_histogram_frontier(depth, logical, 1, &offsets, true);
+        assert_eq!(physical, expected);
+        let peak = logical[0].max(logical[1]);
+        let (meta, winners) = logical_level_storage(range, 380_000, 637, peak)?;
+        assert_eq!(meta as u128, crate::train::resident_metadata_bytes(380_000, peak as u128));
+        let last_packet = (peak + (peak - 1) * 512 + 511) * 64;
+        assert_eq!(last_packet + 64, winners);
+        assert!(logical_level_storage(range, 380_000, 637, peak + 1)?.1 > winners);
+        assert_eq!(terminal_histogram_frontier(depth, logical, 2, &offsets, true), logical);
+        assert_eq!(terminal_histogram_frontier(depth, logical, 1, &offsets, false), logical);
+    }
+    let hist = Histogram::Narrow(narrow::Mode::Batch2Large);
+    assert!(terminal_compact_route(hist, Variant::Paired128, Variant::Paired128));
+    assert!(!terminal_compact_route(hist, Variant::Portable, Variant::Paired128));
+    assert!(!terminal_compact_route(hist, Variant::Paired128, Variant::Portable));
+    assert!(!terminal_compact_route(Histogram::Portable, Variant::Paired128, Variant::Paired128));
+    Ok(())
 }

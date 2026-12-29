@@ -78,7 +78,8 @@
     <section>
       <h2>Install</h2>
       <pre><code>pip install ferrisboost</code></pre>
-      <p>CPU use needs no GPU driver. CUDA requires a compatible NVIDIA GPU and driver. Vulkan requires a Vulkan 1.1 or newer loader and a compatible compute driver. Neither backend requires a local CUDA Toolkit when using the wheels. See <a href="https://github.com/mdai001/FerrisBoost/blob/develop/documents/howto.md#gpu-requirements">GPU requirements</a> and <a href="https://github.com/mdai001/FerrisBoost/blob/develop/documents/howto.md#install-and-check-gpu-drivers">driver installation</a>.</p>
+      <p>FerrisBoost 0.2.1 requires Python 3.9 or later and NumPy 1.22 or later, including NumPy 2.x.</p>
+      <p>CPU use needs no GPU driver. CUDA requires a compatible NVIDIA GPU and driver. Vulkan requires a Vulkan 1.1 or newer loader and a compatible compute driver. Neither backend requires a local CUDA Toolkit when using the wheels. Intel GPUs remain unverified for this release. See <a href="https://github.com/mdai001/FerrisBoost/blob/develop/documents/howto.md#gpu-requirements">GPU requirements</a> and <a href="https://github.com/mdai001/FerrisBoost/blob/develop/documents/howto.md#install-and-check-gpu-drivers">driver installation</a>.</p>
     </section>
 
     <section>
@@ -102,7 +103,7 @@ prediction = model.predict("test.parquet")</code></pre>
 
     <section>
       <h2 id="performance-vs-xgboost">Performance vs XGBoost</h2>
-      <p class="benchmark-note"><strong>XGBoost CUDA = 1.0×</strong> for each metric. Results for the 0.2.0rc1 development build are preliminary. Each range spans HIGGS and Epsilon, with two runs per dataset. We divided each FerrisBoost 0.2.0rc1 measurement by the archived XGBoost 3.4.1 CUDA median for the same dataset. Lower time and memory ratios are better.</p>
+      <p class="benchmark-note"><strong>XGBoost CUDA = 1.0×</strong> for each metric. We tested the FerrisBoost 0.2.1 Linux wheel. Each range spans HIGGS and Epsilon, with two runs per dataset. We divided each FerrisBoost measurement by the median of two XGBoost 3.4.1 CUDA runs on the same dataset. Lower time and memory ratios are better.</p>
       <p class="benchmark-note"><strong>Vulkan stability testing is ongoing. Vulkan results are preliminary.</strong></p>
       <div class="benchmark" role="region" aria-label="GPU benchmark comparison" tabindex="0">
         <table aria-labelledby="performance-vs-xgboost">
@@ -110,20 +111,26 @@ prediction = model.predict("test.parquet")</code></pre>
             <tr><th scope="col">GPU backend</th><th scope="col">Setup</th><th scope="col">Training</th><th scope="col">Setup + training</th><th scope="col">Peak host RAM</th><th scope="col">Active VRAM</th></tr>
           </thead>
           <tbody>
-            <tr><th scope="row">CUDA exact</th><td>0.25–0.86×</td><td>0.37–1.17×</td><td>0.27–0.93×</td><td>0.26–0.48×</td><td>0.81–1.37×</td></tr>
-            <tr><th scope="row">CUDA fast</th><td>0.24–0.87×</td><td>0.34–0.47×</td><td>0.25–0.78×</td><td>0.26–0.38×</td><td>0.55–1.26×</td></tr>
-            <tr><th scope="row">Vulkan exact (in development)</th><td>0.26–0.89×</td><td>0.46–0.77×</td><td>0.29–0.87×</td><td>0.27–0.42×</td><td>0.47–0.77×</td></tr>
+            <tr><th scope="row">CUDA Exact</th><td>0.24–0.56×</td><td>0.44–1.61×</td><td>0.31–1.06×</td><td>0.26–0.50×</td><td>0.65–0.98×</td></tr>
+            <tr><th scope="row">CUDA Fast</th><td>0.24–0.51×</td><td>0.42–0.58×</td><td>0.30–0.54×</td><td>0.27–0.39×</td><td>0.67–0.95×</td></tr>
+            <tr><th scope="row">Vulkan Exact (in development)</th><td>0.26–0.53×</td><td>0.44–0.56×</td><td>0.31–0.54×</td><td>0.27–0.48×</td><td>0.58–0.72×</td></tr>
           </tbody>
         </table>
       </div>
-      <p class="benchmark-note">CUDA exact and Vulkan produced identical models and held-out predictions. Held-out accuracy was <strong>0.999–1.000×</strong> that of XGBoost CUDA.</p>
-      <p class="benchmark-note">Both benchmarks used the same Parquet splits, 100 rounds, depth 6 and 255 bins. Setup covers data preparation, including matrix creation for XGBoost. Training includes deferred GPU initialization and excludes setup and prediction.</p>
-      <p class="benchmark-note"><strong>Vulkan Fast</strong> did not deliver consistent speedups. FerrisBoost 0.2.0 supports Vulkan Exact only.</p>
+      <p class="benchmark-note">In these benchmarks, CUDA Exact and Vulkan Exact produced identical models and held-out predictions. Held-out accuracy was <strong>0.999–1.004×</strong> that of XGBoost CUDA.</p>
+      <p class="benchmark-note">Both benchmarks used the same Parquet splits, 500 rounds, depth 6 and 255 bins. Setup covers data preparation, including matrix creation for XGBoost. Training includes deferred GPU initialization and excludes setup and prediction.</p>
+      <p class="benchmark-note"><strong>Vulkan Fast</strong> did not deliver consistent speedups. Vulkan training supports Exact mode only.</p>
     </section>
 
     <section>
       <h2>Changelog</h2>
       <p>See the <a href="https://github.com/mdai001/FerrisBoost/blob/develop/documents/howto.md">Python API How-To</a> for details.</p>
+      <h3>0.2.1</h3>
+      <ul>
+        <li>Substantially reduced Vulkan Exact training time on HIGGS compared with 0.2.0 in our <a href="#performance-vs-xgboost">500-round benchmarks</a>.</li>
+        <li>Improved the stability of experimental Vulkan training under tight GPU memory budgets and reduced GPU memory use on wide datasets.</li>
+        <li>Updated dependencies and raised the minimum NumPy version to 1.22. NumPy 2.x is supported. We tested NumPy 1.22.0 on Python 3.9 and NumPy 2.6.0 on Python 3.13.</li>
+      </ul>
       <h3>0.2.0</h3>
       <ul>
         <li>Added experimental Vulkan training and prediction on one or more compatible local GPUs, including GPUs from different vendors.</li>

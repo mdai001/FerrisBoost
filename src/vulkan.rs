@@ -870,6 +870,64 @@ mod tests {
 
     #[test]
     #[ignore = "requires a Vulkan compute adapter"]
+    fn scalar_margins_survive_batch_changes_and_cached_reopen() -> Result<()> {
+        let selector = devices()?
+            .first()
+            .ok_or_else(|| anyhow::anyhow!("no Vulkan compute adapter"))?
+            .selector();
+        let mut model = fixture();
+        model.objective = Objective::Logistic;
+        model.class_base_margins.clear();
+
+        let patterns = [[0.0, 1.0], [1.0, 0.0], [f32::NAN, f32::NAN]];
+        let data: Vec<f32> = patterns.into_iter().cycle().take(129).flatten().collect();
+        let explicit: Vec<f32> = (0..130).map(|i| (i as f32 - 32.0) / 32.0).collect();
+
+        for base_score in [0.25, 0.75] {
+            model.base_score = base_score;
+            let session = vk_predict::Session::open(&selector, &model, model.trees.len(), false)?;
+
+            // Repeated shapes reuse params, but per-row margins must still change.
+            let batches = [
+                (129, None),
+                (129, None),
+                (129, Some(&explicit[..129])),
+                (129, Some(&explicit[1..])),
+                (65, None),
+                (1, Some(&explicit[..1])),
+                (129, None),
+            ];
+            for (batch, (rows, init)) in batches.into_iter().enumerate() {
+                let width = model.n_features;
+                let input = &data[..rows * width];
+                let actual = session.predict(input, rows, width, init, None)?;
+                assert_eq!(actual.len(), rows);
+
+                for (i, row) in input.chunks_exact(width).enumerate() {
+                    let expected = match init {
+                        Some(values) => model
+                            .trees
+                            .iter()
+                            .fold(values[i], |margin, tree| margin + tree.leaf_value(row)),
+                        None => model.predict_margin(row),
+                    };
+                    assert_eq!(
+                        actual[i].to_bits(),
+                        expected.to_bits(),
+                        "base_score={base_score} batch={batch} rows={rows} row={i} explicit={}",
+                        init.is_some(),
+                    );
+                }
+            }
+
+            // Return the backend to the idle cache before changing only the intercept.
+            drop(session);
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan compute adapter"]
     fn dense_inference_matches_cpu() -> Result<()> {
         let selector = devices()?
             .first()

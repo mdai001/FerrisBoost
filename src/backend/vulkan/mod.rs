@@ -11,7 +11,7 @@ use crate::{
     split::SplitCandidate,
     types::{GradPair, GradPairFixed, GradQuantizer, RowId},
 };
-use gpu::{Buffer, Gpu};
+use gpu::{optional_allocation, Buffer, Gpu};
 use resident::{Engine, Level};
 
 mod basic;
@@ -171,6 +171,7 @@ struct Worker {
     margin_table: margins::Table,
     pending: Option<(Buffer, Option<usize>)>,
     updates: Option<leaf::Updates>,
+    sampled_cache_declined: bool,
     rows: usize,
     depth: usize,
     leaves: usize,
@@ -460,6 +461,7 @@ impl VulkanHist {
                 margin_table: margins::Table::default(),
                 pending: None,
                 updates: None,
+                sampled_cache_declined: false,
                 rows: 0,
                 gpu,
                 basic: None,
@@ -769,6 +771,36 @@ impl HistogramBackend for VulkanHist {
         }
         (range, scratch)
     }
+    fn reserve_sampled_histograms(
+        &self,
+        rows: usize,
+        blocks: &[(usize, usize, (usize, usize), &[u32])],
+    ) -> Result<bool> {
+        if blocks.is_empty() || self.workers.len() != 1 {
+            return Ok(true);
+        }
+        let mut worker = self.worker(0)?;
+        if worker.sampled_cache_declined {
+            return Ok(false);
+        }
+        // This is before quantization, row compaction and staging any root.
+        // A memory decline can use the original bounded stream/Basic route.
+        let result = optional_allocation((|| {
+            if worker.engine.is_none() {
+                worker.engine = Some(Engine::new(worker.gpu.clone(), worker.depth, worker.leaves)?);
+            }
+            worker.resident()?.reserve_sampled_histograms(rows, blocks)
+        })())?;
+        if result == Some(true) {
+            return Ok(true);
+        }
+        if enabled("FB_VULKAN_PROFILE", false) {
+            eprintln!("vk_profile sampled_histogram_reservation=declined");
+        }
+        worker.gpu.warn_histogram_fallback(gpu::HistogramFallback::Streaming);
+        worker.sampled_cache_declined = true;
+        Ok(false)
+    }
     fn defer_quantization(&self, rows: usize) -> bool {
         self.resident_capable
             && (self.workers.len() == 1 || self.device_quant == Some(true))
@@ -860,7 +892,8 @@ impl HistogramBackend for VulkanHist {
         if !w.quant.can_stage_root(pairs.len()) {
             return Ok(None);
         }
-        let first = w.engine.is_none();
+        // Histogram reservation can create the engine before the first quantization.
+        let first = w.rows == 0;
         let arena = w.root_target(pairs.len())?;
         let Some((buffer, root, active)) =
             w.quant
@@ -888,6 +921,7 @@ impl HistogramBackend for VulkanHist {
     ) -> Result<Option<(GradPairFixed, Vec<u64>)>> {
         let quantize = |i| -> Result<_> {
             let mut w = self.worker(i)?;
+            let first = w.rows == 0;
             let (buffer, root, rows) = w
                 .quant
                 .run(pairs, quantize::Preparation::Scaled(q), None)?
@@ -897,7 +931,7 @@ impl HistogramBackend for VulkanHist {
             };
             w.pending = Some((buffer, None));
             w.rows = pairs.len();
-            if enabled("FB_VULKAN_PROFILE", false) && w.engine.is_none() {
+            if first && enabled("FB_VULKAN_PROFILE", false) {
                 eprintln!(
                     "vk_profile device_quant rows={} bitmap_bytes={} adapter={}",
                     pairs.len(),

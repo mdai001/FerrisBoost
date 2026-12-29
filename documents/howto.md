@@ -1,11 +1,17 @@
 # FerrisBoost Python API How-To
 
-FerrisBoost trains gradient-boosted trees directly from Parquet, CSV,
-CSV.gz, NumPy, pandas and PyArrow. It uses familiar XGBoost parameter
-names and supports [JSON model exchange](#save-load-and-exchange-models-with-xgboost)
-for compatible models.
+Train directly from Parquet, CSV or CSV.gz without building a `DMatrix`
+or `QuantileDMatrix`. You can also pass NumPy arrays, pandas DataFrames
+or PyArrow tables. FerrisBoost uses familiar XGBoost parameter names and
+can [exchange compatible `gbtree` JSON models](#save-load-and-exchange-models-with-xgboost)
+with XGBoost.
 
-This guide targets FerrisBoost **0.2.0**. [Vulkan training and GPU prediction](#vulkan-training-and-gpu-prediction)
+[Column-first streaming GPU training](#train-on-gpu) lets CUDA and
+experimental Vulkan train on data larger than GPU memory. Each selected
+GPU needs enough memory for the row buffers and at least one working
+block of columns.
+
+This guide targets FerrisBoost **0.2.1**. [Vulkan training and GPU prediction](#vulkan-training-and-gpu-prediction)
 are experimental. Vulkan training uses Exact mode. For Fast mode, see
 [CUDA training](#cuda-training). You can also [select a prediction device](#selecting-a-prediction-device)
 independently of the training device.
@@ -29,24 +35,29 @@ See [NumPy training](#train-from-numpy-arrays) for array input and
 
 ## Install
 
-Install FerrisBoost 0.2.0 from [PyPI](https://pypi.org/project/ferrisboost/) in a new environment.
+FerrisBoost 0.2.1 requires Python 3.9 or later and NumPy 1.22 or later,
+including NumPy 2.x. We tested Python 3.9 with NumPy 1.22.0 and Python
+3.13 with NumPy 2.6.0.
+
+Install the latest stable release from [PyPI](https://pypi.org/project/ferrisboost/)
+in a new environment.
 With `uv` on Linux, use the following commands.
 
 ```bash
 uv venv .venv
 source .venv/bin/activate
-uv pip install ferrisboost==0.2.0
+uv pip install ferrisboost
 ```
 
 On Windows with PowerShell, select the virtual environment directly.
 
 ```powershell
 uv venv .venv
-uv pip install --python .venv\Scripts\python.exe ferrisboost==0.2.0
+uv pip install --python .venv\Scripts\python.exe ferrisboost
 ```
 
 On compatible x86-64-v3 systems, you can use
-`uv pip install ferrisboost-v3==0.2.0` instead. Install only one distribution
+`uv pip install ferrisboost-v3` instead. Install only one distribution
 in each environment. You can also [build from source](#install-from-the-source-tree).
 
 ### GPU requirements
@@ -578,8 +589,12 @@ Values of `±inf` are rejected
 during training, as in XGBoost.
 
 Early stopping watches the last configured metric of the last validation set,
-as in XGBoost. Choose metrics with `params["eval_metric"]`, either one name or a
-list:
+as in XGBoost. Use `early_stopping_rounds=None` to disable it. With a metric to
+watch, `0` stops after the first round. In `fb.train`, this setting has no effect
+without a validation metric. The scikit-learn estimators require `eval_set` when early
+stopping is configured.
+
+Choose metrics with `params["eval_metric"]`, either one name or a list:
 
 ```python
 model = fb.train(
@@ -864,9 +879,11 @@ model = fb.train(
 pred = model.predict(X_new, base_margin=np.log(exposure_new))
 ```
 
-- Shape: `(n,)` (or `(n, 1)`) for one output, `(n, num_class)` for
-  `multi:softprob` / `multi:softmax`. Lists, pandas Series and PyArrow arrays work.
-  Values are raw margins (before the sigmoid, exp or softmax) and must be finite.
+- Use shape `(n,)` or `(n, 1)` for one output, `(n, num_class)` for
+  `multi:softprob` / `multi:softmax`, and `(n, len(quantile_alpha))` for
+  multiple quantiles, in `quantile_alpha` order. Lists, pandas Series and
+  PyArrow arrays work. Values are finite raw margins before any objective
+  transform.
 - It **replaces** the intercept; it is not added to it. As in XGBoost the
   intercept is still estimated from the labels (or taken from `base_score`) and
   stored in the model; the margin only changes where each row starts. A
@@ -879,12 +896,12 @@ pred = model.predict(X_new, base_margin=np.log(exposure_new))
   all apply on top of it. `pred_contribs` / `pred_interactions` put the margin
   in the bias column, as XGBoost does (rows still sum to the raw prediction);
   `pred_leaf` ignores it.
-- Files: `base_margin` names a column (a list of `num_class` names for
-  multiclass; a zero-based index for headerless CSV training). The column is
-  excluded from the features, like `label` and `weight`, and file validation
-  sets read the same column from their own files. `Model.predict` and
-  `predict_to_parquet` read the column next to the features, which needs a model
-  with feature names (trained from a table or file).
+- For files, `base_margin` takes one column per output, in class or
+  `quantile_alpha` order. Use a name or a list of names, or zero-based column
+  indices for headerless CSV training. Training excludes these columns from the
+  features, like `label` and `weight`. File validation sets read the same columns
+  from their own files. `Model.predict` and `predict_to_parquet` read named margin
+  columns alongside the features and require a model with feature names.
 
   ```python
   model = fb.train(params, "train.parquet", label="y", base_margin="offset",
@@ -905,11 +922,14 @@ of the same model. Small floating-point differences are possible.
 
 ## Continue training (`init_model`)
 
-`init_model` continues an existing model: the new trees are fitted to the
-residual of the old ones. XGBoost code that passes `xgb_model=` works unchanged
-(it is the same argument under XGBoost's name; give one or the other).
+Pass `init_model` to add boosting rounds to an existing model. FerrisBoost
+also accepts `xgb_model` as an alias. Supply only one of the two arguments.
+
+This example uses a single-output model without early stopping, so each
+round adds one tree.
 
 ```python
+params = {"objective": "reg:squarederror"}
 first = fb.train(params, X, label=y, num_boost_round=100)
 more = fb.train(params, X_new, label=y_new, num_boost_round=50, init_model=first)
 assert more.num_trees == 150          # 100 old trees + 50 new ones
@@ -931,8 +951,9 @@ JSON, or an `xgboost.Booster`. The model passed in is not modified.
   (XGBoost does the same). Categorical features and multiclass models work; a
   model with stored category names codes the new data with them (see
   [Named categories](#named-categories)).
-- Omit `objective` and `num_class` together to inherit them from the model.
-  Quantile models also inherit `quantile_alpha` when available. Supply other
+- With `fb.train`, omit `objective` and `num_class` together to inherit them
+  from the model. Quantile models also inherit `quantile_alpha` when available.
+  If supplied, it must match the original quantiles in order. Supply other
   objective-specific settings again. In particular, `reg:expectileerror`
   requires `expectile_alpha` on every call.
 - A conflicting objective, class count, feature count, feature names,
@@ -955,9 +976,13 @@ JSON, or an `xgboost.Booster`. The model passed in is not modified.
   a positional binding would be left, and that mis-scores silently when the file's
   columns are in another order. Continue it from an array (you own the column
   order), or set `feature_names` on the `Booster`, save it again and pass that.
-  The same rule governs `predict`, `predict_to_parquet` and explanations on files.
-- `sklearn`: `fit(X, y, init_model=)` (or `xgb_model=`) accepts a `Model`, another estimator, a path
-  or a `Booster`, and adds `n_estimators` new rounds.
+  See [File prediction](#file-prediction) for column matching at prediction time.
+- In scikit-learn, `fit(X, y, init_model=model)` (or `xgb_model=model`) accepts a `Model`,
+  another estimator, a path or a `Booster`, and adds `n_estimators` new rounds.
+  A classifier with no explicit `objective` uses the previous model's objective.
+  Regressors and rankers default to `reg:squarederror` and `rank:ndcg`,
+  respectively. Set `objective` explicitly when continuing a model trained with
+  a nondefault objective.
 
 On the same data, keep the row order, sampling settings and seed fixed.
 FerrisBoost uses the absolute round for row and column sampling. Ranking
@@ -1130,8 +1155,9 @@ model = fb.train(
 )
 ```
 
-Use global feature indices, or names for inputs with named columns. Groups may
-overlap: a path must remain within an original group containing all features
+Use zero-based feature indices. With named input, you can also use unique
+column names and mix names and indices in the same group. Groups may overlap.
+A path must remain within an original group containing all features
 already used on that path. Features omitted from every group can only interact
 with themselves. Reusing a feature is allowed. An empty outer list or `None`
 disables constraints; empty inner groups and invalid feature references raise
@@ -1662,8 +1688,9 @@ a FerrisBoost multiclass model, and FerrisBoost loads one trained by XGBoost.
 
 ## scikit-learn estimators
 
-FerrisBoost provides scikit-learn estimators for classification, regression
-and ranking. Each follows the corresponding XGBoost estimator interface.
+Install scikit-learn separately with `python -m pip install scikit-learn`.
+FerrisBoost provides estimators for classification, regression and ranking.
+Each follows the corresponding XGBoost estimator interface.
 
 | XGBoost | FerrisBoost |
 |---|---|
@@ -2130,13 +2157,13 @@ lack a capability or the memory needed by a particular model.
 
 ### Vulkan training and GPU prediction
 
-**Vulkan support is experimental in 0.2.0.** See [GPU requirements](#gpu-requirements)
+**Vulkan support is experimental in 0.2.1.** See [GPU requirements](#gpu-requirements)
 for hardware and driver prerequisites. Training supports only `gpu_math="exact"`,
 the default.
 For `gpu_math="fast"`, use [CUDA](#cuda-training).
 
-FerrisBoost 0.2.0 offers only Exact mode on Vulkan because a separate
-Fast mode did not deliver consistent performance gains across workloads.
+A separate Vulkan Fast mode did not deliver consistent performance
+gains across workloads.
 
 | Operation | Vulkan support |
 |---|---|
@@ -2168,8 +2195,10 @@ scores = model.predict("valid.parquet", device=device)
 leaves = model.predict("valid.parquet", device=device, pred_leaf=True)
 ```
 
-`"vulkan"` selects one adapter, preferring a discrete GPU. Use `"vulkan:N"`
-for one specific adapter or a comma-separated list of distinct local indices
+`"vulkan"` selects a discrete GPU if available. Otherwise it selects the
+first compatible compute adapter, which can be a software device. To
+select a GPU explicitly, use a `"vulkan:N"` selector from `fb.list_gpus()`.
+For multiple GPUs, use a comma-separated list of distinct local indices
 such as `"vulkan:0,1"` for several adapters in one process. These adapters
 can be from different vendors on the same host. Use the indices reported
 by `fb.vulkan_devices()`. CUDA ordinals can differ.
@@ -2194,8 +2223,9 @@ can still perform other supported training steps.
 
 For `device_quantize=True`, select one or more local Vulkan adapters, for
 example `device="vulkan:0,1"`, and set `max_depth` from 0 through 14.
-Every selected GPU must support the operation and have enough memory for
-the rows and at least one working block of columns. If any GPU cannot meet
+Every selected GPU must support double-precision shaders (FP64), meet the
+compute limits for the workload and have enough memory for the row buffers
+and at least one working block of columns. If any GPU cannot meet
 the request, training raises an error. Leave the option unset to allow CPU
 quantization. See [GPU memory](#gpu-memory-for-vulkan-training).
 
@@ -2214,8 +2244,9 @@ You can combine explicit device quantization with these training options.
   `"gradient_based"` and set the rate with `subsample`.
 - Single- and multi-output training includes multiclass classification and
   multi-quantile regression. For [custom objectives](#custom-objectives),
-  the callback computes gradients and Hessians on the host before the GPU
-  quantizes them.
+  Python computes gradients and Hessians on the host. With
+  `device_quantize=True`, the GPU then quantizes them. With automatic
+  selection, quantization can run on the host or the GPU.
 
 #### GPU memory for Vulkan training
 
@@ -2435,15 +2466,19 @@ rows_written = model.predict_to_parquet(
 )
 ```
 
-In named mode (Parquet or CSV with headers), FerrisBoost binds columns by the feature names recorded during training. Surplus columns—including leftover label columns—are ignored automatically. In positional mode (`header=False`), the file must have exactly `model.n_features` columns.
+The model's feature mapping determines how Parquet and CSV columns are matched.
+A named model matches by name in any column order and ignores extra columns,
+such as labels. Every model feature must be present, even if no tree uses it.
+Only columns used by the trees are decoded for scoring. This also applies to
+explanations and `predict_to_parquet`.
 
-Every feature recorded by a named model must appear in the input file,
-including features that no tree uses. Only columns used by the trees are
-decoded for scoring. An unused column can therefore contain unsupported
-values without affecting predictions. This also applies to explanations
-and `predict_to_parquet`.
+A positional model requires exactly `model.n_features` columns in training
+order for both Parquet and CSV. Pass `header=False` for positional CSV only.
 
-A model is bound to file columns by name when it has feature names, including an XGBoost model trained with `feature_names` (its JSON records no FerrisBoost schema mode; the names decide). A model without feature names that was not trained by this version of FerrisBoost (for example an XGBoost model trained on an array) is refused for file input with `ValueError`: see [An XGBoost model has no feature names](#an-xgboost-model-has-no-feature-names).
+A model without a recorded schema can use files when it has complete, unique
+feature names, as in an XGBoost model trained with `feature_names`. Otherwise,
+file input raises `ValueError`. See
+[An XGBoost model has no feature names](#an-xgboost-model-has-no-feature-names).
 
 File prediction preserves row order within each file and processes files
 in sorted order. For automatic CPU sizing, leave `ingest_threads` and
@@ -2740,7 +2775,7 @@ for training and pass it directly to `model.predict` for prediction.
 | `device` | `"cpu"` | Use `"cpu"` for CPU training. Select one CUDA GPU with `"cuda"` (ordinal 0) or `"cuda:N"`. `fb.train` also accepts `"gpu"` for ordinal 0. Vulkan accepts `"vulkan"`, `"vulkan:N"` or a list of distinct local indices such as `"vulkan:0,1"`. See [Train on GPU](#train-on-gpu) |
 | `gpu_memory_budget` | automatic | Positive bytes per selected GPU for training. CUDA reserves headroom and rejects layout overrides that exceed an explicit budget. Vulkan limits live training buffers per adapter and can stream blocks when the cache cannot fit. Driver memory can raise total usage above the budget |
 | `gpu_math` | `"exact"` | Vulkan supports only `"exact"`. CUDA supports `"exact"` (CPU parity) and deterministic `"fast"` for [supported objectives](#cuda-training) |
-| `device_quantize` | `True` on CUDA, automatic on Vulkan | Selects where to quantize gradients and Hessians. CUDA Fast requires `True`. On Vulkan, omit it for automatic selection, use `False` for the host or `True` to require [device quantization](#training-and-sampling) on one or more compatible local adapters at depths 0 through 14. Every selected adapter must qualify. CPU training rejects `True` |
+| `device_quantize` | `True` on CUDA, automatic on Vulkan | Selects where to quantize gradients and Hessians. CUDA Fast requires `True`. On Vulkan, omit it for automatic selection, use `False` for the host or `True` to require [device quantization](#training-and-sampling) on one or more compatible local adapters at depths 0 through 14. Every selected adapter needs FP64 and sufficient resources for `True`. CPU training rejects `True` |
 | `hist_streams` | automatic | CUDA only. Set `1` or `2` to override automatic selection |
 | `resident_blocks` | automatic | CUDA column blocks kept resident, limited to the physical block count. `0` means pure streaming. Larger values reduce repeated uploads and must fit an explicit `gpu_memory_budget` |
 | `hist_nodes_per_batch` | automatic | CUDA batch limit from 1 to 32. Set 1 to disable batching. See [CUDA training](#cuda-training) |
@@ -2775,7 +2810,8 @@ also raise `ValueError` when supplied.
 
 - `num_boost_round` counts boosting rounds (default `10`, minimum `1`). Multiclass and multi-quantile models build one tree per output per round.
 - `label_lower_bound` and `label_upper_bound` supply the bounds for `survival:aft`. Use two arrays or two distinct file columns. You can also pass `label=(lower, upper)`. See [Survival objectives](#survival-objectives).
-- `evals`, `early_stopping_rounds`, `evals_result`, `verbose_eval`, `callbacks`: validation, early stopping, and monitoring; see [Validation and early stopping](#validation-and-early-stopping) and [Custom callbacks](#custom-callbacks).
+- `evals`, `evals_result`, `verbose_eval` and `callbacks` control [validation](#validation-and-early-stopping) and [monitoring](#custom-callbacks).
+- `early_stopping_rounds` sets the number of rounds to wait for improvement. Use `None` to disable early stopping. With a monitored metric, `0` stops after the first round.
 - `quiet`: Set `True` to suppress routine progress logging on stderr.
 - `header`: Set `False` for headerless CSV files using positional column indices.
 - `weight` supplies one weight per row, or one per query for ranking. For files, select a column by name or by index for headerless CSV. Repeat each query weight on every row in that query.
@@ -3009,7 +3045,10 @@ See [Selecting a prediction device](#selecting-a-prediction-device).
 
 ### Positional CSV prediction column count mismatch
 
-In positional mode (`header=False`), test CSV files must contain exactly `model.n_features` columns. In contrast to named mode (which can safely filter and ignore surplus label columns), positional mode binds by column position, so a leftover training label column in the test file will cause a column count mismatch error.
+For a positional model, supply exactly `model.n_features` columns in
+training order. Remove the label column from both CSV and Parquet inputs.
+Use `header=False` for positional CSV. See [File prediction](#file-prediction)
+for named models and imported models.
 
 ### max_depth is out of range
 

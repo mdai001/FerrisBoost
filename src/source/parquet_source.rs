@@ -2607,6 +2607,11 @@ impl BlockSource for ParquetBlockSource {
             .groups
             .get(i)
             .ok_or_else(|| anyhow::anyhow!("column block {i} does not exist"))?;
+        anyhow::ensure!(
+            cols.last().is_none_or(|&last| last < feat_ids.len())
+                && cols.windows(2).all(|pair| pair[0] < pair[1]),
+            "column block {i} requires strictly increasing in-range column indices"
+        );
         // 全选(或空)就走原路,别为一个退化情况多写一条路径。
         if cols.is_empty() || cols.len() == feat_ids.len() {
             return self.with_block(i, f);
@@ -2777,12 +2782,7 @@ impl ParquetBlockSource {
             unreachable!("disk column reads require a spill cache");
         };
         let feat_ids = &self.groups[i];
-        for &local in cols {
-            anyhow::ensure!(
-                local < feat_ids.len(),
-                "column block {i} has no local feature {local}"
-            );
-        }
+        // The selection was validated by with_block_cols or resolved by feature_column.
         let checked = verified
             .get(i)
             .ok_or_else(|| anyhow::anyhow!("cache block {i} has no checksum state"))?
@@ -2800,9 +2800,14 @@ impl ParquetBlockSource {
         let col_bytes = self.n_rows * width.bytes();
         let mut file = File::open(dir.join(format!("block-{i}.bin")))?;
         let mut data = BinData::missing(width, cols.len() * self.n_rows);
-        for (slot, &local) in cols.iter().enumerate() {
-            file.seek(SeekFrom::Start((local * col_bytes) as u64))?;
-            file.read_exact(&mut data.as_le_bytes_mut()[slot * col_bytes..(slot + 1) * col_bytes])?;
+        // Adjacent physical columns occupy one contiguous range. Never read
+        // across a gap just to reduce the number of seeks.
+        let mut dst = data.as_le_bytes_mut();
+        for run in cols.chunk_by(|a, b| *a + 1 == *b) {
+            let (bytes, rest) = dst.split_at_mut(run.len() * col_bytes);
+            file.seek(SeekFrom::Start((run[0] * col_bytes) as u64))?;
+            file.read_exact(bytes)?;
+            dst = rest;
         }
         self.cache_reads.fetch_add(1, Ordering::Relaxed);
         self.source_bytes
@@ -4467,6 +4472,70 @@ mod tests {
         assert_eq!(src.cache_read_count(), 2 + 2 * src.n_blocks());
         assert_eq!(src.parquet_load_count(), src.n_blocks());
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn spill_selection_rejects_invalid_indices_before_full_block_shortcut() {
+        let path = write_fixture("invalid_spill_selection");
+        let (disk, _) = ParquetBlockSource::open_with_cache(
+            &path,
+            "target",
+            16,
+            2,
+            QuantizedCacheOptions {
+                budget_bytes: Some(0),
+                path: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(disk.block_features(0).unwrap().len(), 2);
+        for cols in [[0, 2], [0, 0], [1, 0]] {
+            assert!(disk
+                .with_block_cols(0, &cols, &mut |_| panic!("invalid selection exposed"))
+                .is_err());
+        }
+        assert_eq!(disk.cache_read_count(), 0);
+        disk.with_block_cols(0, &[0, 1], &mut |b| assert_eq!(b.feat_ids.len(), 2))
+            .unwrap();
+        std::fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn spill_adjacent_and_sparse_columns_match_full_block() {
+        let rows = 4096;
+        let path = write_wide_range("spill_runs", rows, 8);
+        let cols = [0, 1, 3, 5, 6, 7];
+        for bins in [16, 1000] {
+            let (disk, _) = ParquetBlockSource::open_with_cache(
+                &path,
+                "target",
+                bins,
+                16,
+                QuantizedCacheOptions {
+                    budget_bytes: Some(0),
+                    path: None,
+                },
+            )
+            .unwrap();
+            let width = if bins == 16 { 1 } else { 2 };
+            let mut expected = Vec::new();
+            disk.with_block(0, &mut |b| {
+                assert_eq!(b.data.byte_len(), 8 * rows * width);
+                expected = gather_columns(b.data.as_le_bytes(), &cols, rows * width);
+            })
+            .unwrap();
+            disk.with_block_cols(0, &cols, &mut |b| {
+                assert_eq!(b.feat_ids, [0, 1, 3, 5, 6, 7]);
+                assert_eq!(b.data.as_le_bytes(), expected);
+            })
+            .unwrap();
+            assert_eq!(
+                disk.source_bytes_read(),
+                Some(((8 + cols.len()) * rows * width) as u64)
+            );
+            assert_eq!(disk.cache_read_count(), 2);
+        }
+        std::fs::remove_file(path).ok();
     }
 
     #[test]

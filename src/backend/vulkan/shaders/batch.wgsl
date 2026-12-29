@@ -35,6 +35,7 @@ fn narrow_hist(@builtin(workgroup_id) group: vec3<u32>,
     let row_start = metadata.data[job] + start;
     let features = metadata.prefix[1];
     let bins_per_node = metadata.prefix[2];
+    let hist_slot = select(node, node / 2u, metadata.prefix[7] == 3u);
     let stride = metadata.prefix[0];
     let a = load_sample(row_start, lane, length);
     let b = load_sample(row_start, lane + ${lanes}u, length);
@@ -43,11 +44,13 @@ fn narrow_hist(@builtin(workgroup_id) group: vec3<u32>,
     for (var first = group.y * COLUMNS; first < features; first += grid.y * COLUMNS) {
         // All lanes finish reading the previous tile before it is reused.
         workgroupBarrier();
+        // @clear_begin
         for (var j = lane; j < 4u * PLANE_BINS; j += ${lanes}u) {
             atomicStore(&partial[j], 0u);
         }
         workgroupBarrier();
         let n = min(COLUMNS, features - first);
+        // @clear_end
         for (var k = 0u; k < n; k++) {
             var slot = first + k;
             if metadata.prefix[7] != 0u { slot = offsets[features + 1u + slot]; }
@@ -58,11 +61,12 @@ fn narrow_hist(@builtin(workgroup_id) group: vec3<u32>,
             update(d.row, d.value, base, k);
         }
         workgroupBarrier();
+        // @flush_begin
         for (var k = 0u; k < n; k++) {
             let feature = first + k;
             let begin = offsets[feature];
             if lane < offsets[feature + 1u] - begin {
-                let dst = (node * bins_per_node + begin + lane) * 4u;
+                let dst = (hist_slot * bins_per_node + begin + lane) * 4u;
                 let local = (k * 255u + lane) * 4u;
                 if count <= ${tile}u {
                     store_partial(dst, local);
@@ -72,5 +76,6 @@ fn narrow_hist(@builtin(workgroup_id) group: vec3<u32>,
                 }
             }
         }
+        // @flush_end
     }
 }

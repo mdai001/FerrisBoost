@@ -335,7 +335,33 @@ impl Drop for GpuInner {
 
 type ProgramMap = std::collections::HashMap<([u8; 32], String, usize), Program>;
 
+// A scoped device can survive multiple fits. Clear this mask on session reuse.
+#[derive(Clone, Copy)]
+pub(super) enum HistogramFallback {
+    MappedColumns,
+    ExactCapacity,
+    Streaming,
+    FullTerminal,
+}
+
+impl HistogramFallback {
+    fn message(self) -> &'static str {
+        match self {
+            Self::MappedColumns => "device-local column allocation failed, using mapped columns",
+            Self::ExactCapacity => "extra histogram capacity unavailable, allocating only the selected bins",
+            Self::Streaming => "resident histogram reservation failed, switching to bounded block training",
+            Self::FullTerminal => "terminal histogram compaction unavailable for this level, using full storage",
+        }
+    }
+
+    fn first(self, seen: &AtomicUsize) -> bool {
+        let flag = 1usize << self as usize;
+        seen.fetch_or(flag, Ordering::Relaxed) & flag == 0
+    }
+}
+
 pub(crate) struct Gpu {
+    histogram_warnings: AtomicUsize,
     // Owned by the scoped training device only. ProgramInner holds GpuInner,
     // never the outer Gpu or any descriptor sets and training buffers.
     programs: Option<Mutex<ProgramMap>>,
@@ -689,6 +715,7 @@ impl Gpu {
             eprintln!("warning: vulkan:{index} using exact split 32-bit histogram atomics (native buffer atomics unavailable)");
         }
         Ok(Arc::new(Self {
+            histogram_warnings: AtomicUsize::new(0),
             programs: None,
             info,
             fp64,
@@ -722,6 +749,7 @@ impl Gpu {
             .map_err(|_| anyhow::anyhow!("Vulkan queue poisoned"))?;
         ensure!(!state.failed, "Vulkan queue submission previously failed");
         self.programs.get_or_insert_with(Mutex::default);
+        self.histogram_warnings.store(0, Ordering::Relaxed);
         budget.peak.store(0, Ordering::Relaxed);
         Ok(())
     }
@@ -747,6 +775,12 @@ impl Gpu {
             }
         }
         result
+    }
+
+    pub(super) fn warn_histogram_fallback(&self, reason: HistogramFallback) {
+        if reason.first(&self.histogram_warnings) {
+            eprintln!("warning: vulkan:{} {}", self.info.index, reason.message());
+        }
     }
 
     pub(crate) fn peak(&self) -> usize {
@@ -2136,6 +2170,23 @@ mod limit_tests {
         assert!(!valid(&[usize::MAX], 4, 4, usize::MAX));
         assert!(!valid(&[0], 0, 4, 4));
         assert!(!valid(&[0], 3, 4, 4));
+    }
+
+    #[test]
+    fn histogram_warnings_are_once_per_device_and_reason() {
+        let seen = AtomicUsize::new(0);
+        for reason in [
+            HistogramFallback::MappedColumns,
+            HistogramFallback::ExactCapacity,
+            HistogramFallback::Streaming,
+            HistogramFallback::FullTerminal,
+        ] {
+            assert!(reason.first(&seen));
+            assert!(!reason.first(&seen));
+            assert!(reason.first(&AtomicUsize::new(0)));
+        }
+        seen.store(0, Ordering::Relaxed);
+        assert!(HistogramFallback::FullTerminal.first(&seen));
     }
 
     #[test]

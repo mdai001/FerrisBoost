@@ -3937,6 +3937,10 @@ fn metadata_fits_deep_trees_and_large_row_sets() {
     assert_eq!(resident_metadata_bytes(100_000, 32), 112 + 400_000 + 1024);
 }
 
+pub(crate) fn resident_histogram_bytes(bins: u128, nodes: u128) -> u128 {
+    (bins * nodes * 16).max(4)
+}
+
 fn resident_work_fits(
     rows: usize,
     range: usize,
@@ -4223,7 +4227,7 @@ fn build_tree(
                 range,
                 resident_budget,
                 plans.iter().map(|plan| {
-                    let hist = u128::from(*plan.hist_offsets.last().unwrap()) * 16 * max_nodes;
+                    let hist = resident_histogram_bytes(u128::from(*plan.hist_offsets.last().unwrap()), max_nodes);
                     let columns = source.n_rows() as u128
                         * plan.handed_feats.len() as u128
                         * cuts.block_width(&plan.handed_feats).bytes() as u128;
@@ -4257,7 +4261,10 @@ fn build_tree(
             for feats in &all_block_feats {
                 let columns = feats.len() as u128;
                 let bins = feats.iter().map(|&f| cuts.n_bins(f) as u128).sum::<u128>();
-                let hist = bins * 16 * peak;
+                // Reserve headroom for future masks. Actual bank allocations
+                // use the selected bin sum and may grow up to this ceiling.
+                let hist = resident_histogram_bytes(bins, peak);
+                let parent_hist = resident_histogram_bytes(bins, peak / 2);
                 let data = rows * columns * cuts.block_width(feats).bytes() as u128;
                 let winners = peak * (columns.min(512) + 1) * 64;
                 if winners > range as u128 {
@@ -4267,7 +4274,7 @@ fn build_tree(
                     + (2 * columns + 1) * 4
                     + resident_metadata_bytes(rows, peak)
                     + hist
-                    + hist / 2
+                    + parent_hist
                     + winners
                     + 7 * 4096;
                 if bytes > budget as u128
@@ -4284,7 +4291,31 @@ fn build_tree(
 
     // Gradient residency is independent of feature residency. The tiled and
     // per-block builders can share one fixed-pair buffer with host row spans.
-    let resident_level_eligible = resident_fits && level_eligible;
+    let mut resident_level_eligible = resident_fits && level_eligible;
+    if resident_level_eligible
+        && sampled.is_some()
+        && source.has_resident_columns()
+        && !cache_shapes.is_empty()
+    {
+        // Compact source blocks have no persistent column identity.
+        let work: Vec<_> = plans
+            .iter()
+            .filter(|plan| !plan.compact)
+            .map(|plan| {
+                (
+                    plan.physical,
+                    cuts.block_width(&plan.handed_feats).bytes(),
+                    cache_shapes[plan.physical],
+                    plan.hist_offsets.as_slice(),
+                )
+            })
+            .collect();
+        resident_level_eligible = cfg
+            .histogram_backend
+            .as_deref()
+            .unwrap()
+            .reserve_sampled_histograms(source.n_rows(), &work)?;
+    }
     let blocked = require_device_quant && !resident_level_eligible;
     let mut t = Tree::default();
     let setup_timer = prof::Timer::new(&prof::TREE_SETUP);

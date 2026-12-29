@@ -530,20 +530,14 @@ impl Stream {
                     engine.blocks.insert(tile.key, block);
                 }
                 let block = engine.blocks.get_mut(&tile.key).unwrap();
-                block.offsets.clone_from(&tile.offsets);
-                block.layout.write(0, cast_slice(&tile.offsets))?;
-                let slots: Vec<_> = (tile.start..tile.end)
-                    .map(|i| column_slot(stable, i, level.selected.map_or(i, |s| s[i])) as u32)
-                    .collect();
-                block
-                    .layout
-                    .write(tile.offsets.len() * 4, cast_slice(&slots))?;
+                let slots = (tile.start..tile.end)
+                    .map(|i| column_slot(stable, i, level.selected.map_or(i, |s| s[i])) as u32);
+                block.write_layout(&tile.offsets, slots.clone())?;
                 block.bucket = Bucket::root(&tile.offsets);
                 if let Some(Bucket::Wide { dense, .. }) = &mut block.bucket {
                     *dense = slots
-                        .iter()
                         .zip(tile.offsets.windows(2))
-                        .all(|(&col, o)| store.state[col as usize].dense(o[1] - o[0]));
+                        .all(|(col, o)| store.state[col as usize].dense(o[1] - o[0]));
                 }
             }
         }
@@ -564,7 +558,7 @@ impl Stream {
             };
             // The final scratch buffer has no child consumer. Dense scoring
             // can use the sibling difference directly without storing it.
-            block.metadata(gpu, layout.rows, &args, source, hist, final_level)?;
+            block.metadata(gpu, layout.rows, &args, source, hist, final_level, false)?;
             if layout.packed && level.depth > 0 {
                 block.meta.write(24, cast_slice(&[1u32]))?;
             }

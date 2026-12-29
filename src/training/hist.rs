@@ -111,6 +111,14 @@ pub trait HistogramBackend: Send + Sync {
     fn resident_limits(&self, _rows: usize, _peak: usize) -> (usize, usize) {
         (96 << 20, 0)
     }
+    /// Reserve a sampled resident frontier before committing to device rows.
+    fn reserve_sampled_histograms(
+        &self,
+        _rows: usize,
+        _blocks: &[(usize, usize, (usize, usize), &[u32])],
+    ) -> anyhow::Result<bool> {
+        Ok(true)
+    }
     fn defer_quantization(&self, _rows: usize) -> bool {
         false
     }

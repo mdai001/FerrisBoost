@@ -547,7 +547,18 @@ impl Quantizer {
                     include_bytes!("shaders/sample.spv")
                 };
                 let bindings = if self.margins.is_some() { 6 } else { 4 };
-                let make_sample = || gpu.program(shader, "sample_pairs", bindings);
+                let make_sample = || {
+                    if self.margins.is_some() && gpu.score_threads >= WORKGROUP_SIZE {
+                        let subgroup = include_bytes!("shaders/sample_resident_subgroup.spv");
+                        if let Ok(program) = gpu.program(subgroup, "sample_pairs", bindings) {
+                            if super::enabled("FB_VULKAN_PROFILE", false) {
+                                eprintln!("vk_profile resident_sample_reduction=subgroup");
+                            }
+                            return Ok(program);
+                        }
+                    }
+                    gpu.program(shader, "sample_pairs", bindings)
+                };
                 let make_bounds =
                     || gpu.program(include_bytes!("shaders/bounds.spv"), "sample_bounds", 3);
                 let make_quantize =

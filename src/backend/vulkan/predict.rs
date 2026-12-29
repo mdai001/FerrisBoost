@@ -181,6 +181,8 @@ struct Workspace {
     buffers: Bindings,
     full: Command,
     tail: Option<(usize, Command)>,
+    // The shader only reads params. Never reuse margin contents across calls.
+    last_params: Option<[u32; 8]>,
 }
 
 struct Bindings {
@@ -283,7 +285,7 @@ impl Queue {
         let gpu = &self.gpu;
         let input = gpu.buffer((4 * capacity * width).max(4), false, false)?;
         let margins = gpu.buffer(4 * capacity * outputs, false, true)?;
-        let params = gpu.buffer(24, false, false)?;
+        let params = gpu.buffer(32, false, false)?;
         let staged = if width == 0 {
             None
         } else {
@@ -302,11 +304,19 @@ impl Queue {
             buffers,
             full,
             tail: None,
+            last_params: None,
         });
         Ok(())
     }
 
-    fn run(&mut self, key: &Key, data: &[f32], width: usize, result: &mut [f32]) -> Result<()> {
+    fn run(
+        &mut self,
+        key: &Key,
+        data: &[f32],
+        width: usize,
+        result: &mut [f32],
+        scalar_base: Option<f32>,
+    ) -> Result<()> {
         let outputs = key.outputs as usize;
         let rows = result.len() / outputs;
         self.prepare(rows, width, outputs)?;
@@ -323,18 +333,23 @@ impl Queue {
                 b.input
                     .write(0, cast_slice(&data[start * width..end * width]))?;
             }
-            b.margins.write(0, cast_slice(out))?;
-            b.params.write(
-                0,
-                cast_slice(&[
-                    count as u32,
-                    width as u32,
-                    key.outputs,
-                    key.trees,
-                    key.tree_offset,
-                    key.cat_offset,
-                ]),
-            )?;
+            if scalar_base.is_none() {
+                b.margins.write(0, cast_slice(out))?;
+            }
+            let params = [
+                count as u32,
+                width as u32,
+                key.outputs,
+                key.trees,
+                key.tree_offset,
+                key.cat_offset,
+                scalar_base.map_or(0, f32::to_bits),
+                u32::from(scalar_base.is_some()),
+            ];
+            if ws.last_params != Some(params) {
+                b.params.write(0, cast_slice(&params))?;
+                ws.last_params = Some(params);
+            }
 
             // A mapped dispatch masks excess lanes using params.rows. A copy
             // must itself stop at the live row count, even on a smaller call.
@@ -377,7 +392,14 @@ impl Backend {
         })
     }
 
-    fn run(&mut self, data: &[f32], rows: usize, width: usize, result: &mut [f32]) -> Result<()> {
+    fn run(
+        &mut self,
+        data: &[f32],
+        rows: usize,
+        width: usize,
+        result: &mut [f32],
+        scalar_base: Option<f32>,
+    ) -> Result<()> {
         crate::ensure_input!(
             width >= self.required
                 && width <= u32::MAX as usize
@@ -391,7 +413,7 @@ impl Backend {
         let key = &self.key;
         let devices = self.queues.len();
         if devices == 1 || rows == 1 {
-            return self.queues[0].run(key, data, width, result);
+            return self.queues[0].run(key, data, width, result, scalar_base);
         }
         // No global worker pool to inherit after fork. The scope also waits
         // for every outstanding queue when spawning or scoring a shard fails.
@@ -407,7 +429,7 @@ impl Backend {
                 start += n;
                 handles.push(
                     std::thread::Builder::new()
-                        .spawn_scoped(scope, move || queue.run(key, x, width, out))?,
+                        .spawn_scoped(scope, move || queue.run(key, x, width, out, scalar_base))?,
                 );
             }
             let mut result = Ok(());
@@ -543,6 +565,10 @@ impl Session {
             len <= isize::MAX as usize / 4,
             "Prediction output too large"
         );
+        // A scalar model intercept is uniform across all rows and shards.
+        // Pass its bits with the dispatch, including on a reused model.
+        let scalar_base =
+            (outputs == 1 && init.is_none() && leaf_trees.is_none()).then(|| self.base[0]);
         let mut result = match init {
             Some(values) => {
                 crate::ensure_input!(
@@ -552,7 +578,7 @@ impl Session {
                 );
                 values.to_vec()
             }
-            None if outputs == 1 => vec![self.base[0]; rows],
+            None if scalar_base.is_some() => vec![0.0; rows],
             None => self.base.repeat(rows),
         };
         let mut slot = self
@@ -563,7 +589,7 @@ impl Session {
             .map_err(|_| anyhow::anyhow!("Poisoned Vulkan prediction session"))?;
         // Return the backend only after successful completion of all shards.
         let mut backend = slot.take().context("Invalidated prediction session")?;
-        backend.run(data, rows, width, &mut result)?;
+        backend.run(data, rows, width, &mut result, scalar_base)?;
         *slot = Some(backend);
         Ok(result)
     }

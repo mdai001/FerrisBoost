@@ -6,10 +6,12 @@ fn dense_bin(base: u32, i: u32, n: u32, word: u32, first: u32) -> Pair {
     if parent == 0xffffffffu { return read_bin(base + i); }
     let size = metadata.prefix[2];
     let sibling = metadata.data[word + 3u];
+    let compact = metadata.prefix[7] == 3u;
+    let sibling_slot = select(sibling, sibling / 2u, compact);
     let bin = first + i;
-    let v = subtract(parent_bin(parent * size + bin), read_bin(sibling * size + bin));
+    let v = subtract(parent_bin(parent * size + bin), read_bin(sibling_slot * size + bin));
     // A terminal tile has no children consuming its derived bins.
-    if metadata.prefix[7] != 2u { current_hist[base + i] = v; }
+    if metadata.prefix[7] < 2u { current_hist[base + i] = v; }
     return v;
 }
 
@@ -34,7 +36,8 @@ fn paired_score128(@builtin(workgroup_id) group: vec3<u32>,
     var candidate: Packet;
     for (var f = group.x; f < features; f += groups) {
         let first = offsets[f];
-        let base = node * metadata.prefix[2] + first;
+        let slot = select(node, node / 2u, metadata.prefix[7] == 3u);
+        let base = slot * metadata.prefix[2] + first;
         let n = offsets[f + 1u] - first;
         var forward: Packet;
         var prefix = Pair(0u);

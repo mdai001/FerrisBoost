@@ -78,16 +78,49 @@ fn partition_count(@builtin(workgroup_id) group: vec3<u32>,
     if lane == 0u { tile_offsets[group.x] = sums[0][0]; }
 }
 
-@compute @workgroup_size(1)
-fn partition_scan(@builtin(workgroup_id) group: vec3<u32>) {
+@compute @workgroup_size(128)
+fn partition_scan(@builtin(workgroup_id) group: vec3<u32>,
+                  @builtin(local_invocation_index) lane: u32) {
     let job = group.x * 8u;
-    var total = 0u;
-    for (var t = metadata.data[job + 6u]; t < metadata.data[job + 7u]; t++) {
-        let count = tile_offsets[t];
-        tile_offsets[t] = total;
-        total += count;
+    let tile_start = metadata.data[job + 6u];
+    let tile_end = metadata.data[job + 7u];
+    let count = tile_end - tile_start;
+    // Contiguous chunks keep the lane prefixes in tile order.
+    let chunk = (count + LANES - 1u) / LANES;
+    let first = tile_start + lane * chunk;
+    let last = min(tile_end, first + chunk);
+    var local_total = 0u;
+    for (var t = first; t < last; t++) {
+        local_total += tile_offsets[t];
     }
-    arena[metadata.data[job + 5u]] = total;
+
+    sums[0][lane] = local_total;
+    workgroupBarrier();
+    var src = 0u;
+    for (var step = 1u; step < LANES; step *= 2u) {
+        var value = sums[src][lane];
+        if lane >= step {
+            value += sums[src][lane - step];
+        }
+        src = 1u - src;
+        sums[src][lane] = value;
+        workgroupBarrier();
+    }
+
+    var preceding = 0u;
+    if lane > 0u {
+        preceding = sums[src][lane - 1u];
+    }
+    var within = 0u;
+    for (var t = first; t < last; t++) {
+        let left_count = tile_offsets[t];
+        tile_offsets[t] = preceding + within;
+        within += left_count;
+    }
+    if lane == 0u {
+        // Empty jobs have zero-length chunks and a zero total.
+        arena[metadata.data[job + 5u]] = sums[src][LANES - 1u];
+    }
 }
 
 // Scatter one tile using its exclusive left prefix and the job's total left

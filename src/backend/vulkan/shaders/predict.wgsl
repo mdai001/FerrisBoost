@@ -5,6 +5,8 @@ struct Params {
     trees: u32,
     tree_offset: u32,
     cat_offset: u32,
+    base_bits: u32,
+    uniform_base: u32,
 }
 
 @group(0) @binding(0) var<storage, read> model: array<u32>;
@@ -16,11 +18,16 @@ struct Params {
 fn predict(@builtin(global_invocation_id) id: vec3<u32>) {
     let row = id.x;
     if row >= params.rows { return; }
-    // Keep the original addition order. A single output needs only one
-    // read of the initial margin and one final store per row.
+    // Keep tree addition order. A uniform intercept needs no per-row read.
     let scalar = params.outputs == 1u;
     var margin = 0.0;
-    if scalar { margin = margins[row]; }
+    if scalar {
+        if params.uniform_base != 0u {
+            margin = bitcast<f32>(params.base_bits);
+        } else {
+            margin = margins[row];
+        }
+    }
     for (var t = 0u; t < params.trees; t++) {
         let tree = params.tree_offset + 2u * t;
         var node = model[tree] * 8u;
