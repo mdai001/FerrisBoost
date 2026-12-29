@@ -151,3 +151,37 @@ def test_deep_numeric_frontier(compare, depth):
         # allocation above is a logical size, not a measured transfer count.
         if len(x) % 4 or "mapped_columns=true" in log:
             assert " upload_submits=0 " in log, log
+
+
+@pytest.mark.parametrize("missing, sampling", [
+    pytest.param(False, 1.0, id="dense"),
+    pytest.param(True, 1.0, id="missing"),
+    pytest.param(False, 0.6, id="sampled"),
+])
+def test_host_pairs_reach_full_terminal_resident_frontier(compare, missing, sampling):
+    depth = 6
+    # Both the sampled reservation and direct root need >512 selected columns.
+    features = 900 if sampling < 1 else 513
+    # Each column starts with 192 byte bins. Uniform targets in groups of
+    # three give balanced splits and leave three rows in every terminal leaf.
+    values = np.arange(192, dtype=np.float32)
+    x = np.repeat(values[:, None], features, axis=1)
+    if missing:
+        # Missing data rules out the paired scorer after root reservation.
+        # The remaining identical columns still support a full tree.
+        x[0, -1] = np.nan
+    y = values // 3
+    # Square error with no row sampling and device quantization disabled uses
+    # host-supplied gradient pairs throughout the fit.
+    tree, log = compare(x, y, max_depth=depth, max_bin=255, cols_per_block=features,
+                        colsample_bytree=sampling, gpu_memory_budget=192 << 20,
+                        device_quantize=False)
+
+    # The compare fixture already checks byte-exact CPU model and prediction
+    # parity. A full tree forces all 32 nodes at the last scoring level.
+    assert int(tree["tree_param"]["num_nodes"]) == (1 << (depth + 1)) - 1
+    levels = re.search(r"\blevel_submits=(\d+)\b", log)
+    if levels is None or int(levels[1]) == 0:
+        pytest.skip("Vulkan adapter did not select resident scoring")
+    assert int(levels[1]) == depth, log
+    assert re.search(r"vk_profile resident_blocks=1\b[^\n]*\bexternal_pairs=false\b", log), log

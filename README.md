@@ -4,7 +4,7 @@ FerrisBoost is a Rust-backed gradient-boosted tree library for large tabular
 datasets. Train directly from files or in-memory data with a Python API
 that uses familiar XGBoost parameter names.
 
-FerrisBoost 0.2.1 supports CPU, NVIDIA CUDA and **experimental Vulkan**
+FerrisBoost 0.2.1.post1 supports CPU, NVIDIA CUDA and **experimental Vulkan**
 training and prediction. See the [Python API How-To](https://github.com/mdai001/FerrisBoost/blob/develop/documents/howto.md)
 for available devices and supported features.
 
@@ -60,7 +60,7 @@ Install the portable wheel from [PyPI](https://pypi.org/project/ferrisboost/). W
 pip install ferrisboost
 ```
 
-These examples target FerrisBoost 0.2.1, which requires NumPy 1.22 or later.
+These examples target FerrisBoost 0.2.1.post1, which requires NumPy 1.22 or later.
 NumPy 2.x is supported.
 On CPUs that support x86-64-v3, you can choose the optimized distribution
 instead. Both packages provide the same `ferrisboost` import and model format.
@@ -368,6 +368,10 @@ logging, [GPU training](https://github.com/mdai001/FerrisBoost/blob/develop/docu
 ## Changelog
 
 See the [Python API How-To](https://github.com/mdai001/FerrisBoost/blob/develop/documents/howto.md) for details.
+
+### 0.2.1.post1
+
+- Fixed a Vulkan Exact training bug that could produce incorrect models on wide datasets when gradients were quantized on the CPU.
 
 ### 0.2.1
 

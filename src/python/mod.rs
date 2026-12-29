@@ -6071,10 +6071,10 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(rank_score, m)?)?;
     m.add_function(wrap_pyfunction!(train_dense, m)?)?;
     m.add_function(wrap_pyfunction!(train_file, m)?)?;
-    // Keep the PEP 440 spelling for both final versions and release candidates.
+    // Match the PEP 440 version in the wheel metadata.
     m.add(
         "__version__",
-        env!("CARGO_PKG_VERSION").replace("-rc.", "rc"),
+        env!("CARGO_PKG_VERSION").replace("-rc.", "rc").replace("-post", ".post"),
     )?;
     Ok(())
 }

@@ -78,7 +78,7 @@
     <section>
       <h2>Install</h2>
       <pre><code>pip install ferrisboost</code></pre>
-      <p>FerrisBoost 0.2.1 requires Python 3.9 or later and NumPy 1.22 or later, including NumPy 2.x.</p>
+      <p>FerrisBoost 0.2.1.post1 requires Python 3.9 or later and NumPy 1.22 or later, including NumPy 2.x.</p>
       <p>CPU use needs no GPU driver. CUDA requires a compatible NVIDIA GPU and driver. Vulkan requires a Vulkan 1.1 or newer loader and a compatible compute driver. Neither backend requires a local CUDA Toolkit when using the wheels. Intel GPUs remain unverified for this release. See <a href="https://github.com/mdai001/FerrisBoost/blob/develop/documents/howto.md#gpu-requirements">GPU requirements</a> and <a href="https://github.com/mdai001/FerrisBoost/blob/develop/documents/howto.md#install-and-check-gpu-drivers">driver installation</a>.</p>
     </section>
 
@@ -125,6 +125,10 @@ prediction = model.predict("test.parquet")</code></pre>
     <section>
       <h2>Changelog</h2>
       <p>See the <a href="https://github.com/mdai001/FerrisBoost/blob/develop/documents/howto.md">Python API How-To</a> for details.</p>
+      <h3>0.2.1.post1</h3>
+      <ul>
+        <li>Fixed a Vulkan Exact training bug that could produce incorrect models on wide datasets when gradients were quantized on the CPU.</li>
+      </ul>
       <h3>0.2.1</h3>
       <ul>
         <li>Substantially reduced Vulkan Exact training time on HIGGS compared with 0.2.0 in our <a href="#performance-vs-xgboost">500-round benchmarks</a>.</li>

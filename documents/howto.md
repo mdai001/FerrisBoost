@@ -11,7 +11,7 @@ experimental Vulkan train on data larger than GPU memory. Each selected
 GPU needs enough memory for the row buffers and at least one working
 block of columns.
 
-This guide targets FerrisBoost **0.2.1**. [Vulkan training and GPU prediction](#vulkan-training-and-gpu-prediction)
+This guide targets FerrisBoost **0.2.1.post1**. [Vulkan training and GPU prediction](#vulkan-training-and-gpu-prediction)
 are experimental. Vulkan training uses Exact mode. For Fast mode, see
 [CUDA training](#cuda-training). You can also [select a prediction device](#selecting-a-prediction-device)
 independently of the training device.
@@ -35,7 +35,7 @@ See [NumPy training](#train-from-numpy-arrays) for array input and
 
 ## Install
 
-FerrisBoost 0.2.1 requires Python 3.9 or later and NumPy 1.22 or later,
+FerrisBoost 0.2.1.post1 requires Python 3.9 or later and NumPy 1.22 or later,
 including NumPy 2.x. We tested Python 3.9 with NumPy 1.22.0 and Python
 3.13 with NumPy 2.6.0.
 
@@ -2157,7 +2157,7 @@ lack a capability or the memory needed by a particular model.
 
 ### Vulkan training and GPU prediction
 
-**Vulkan support is experimental in 0.2.1.** See [GPU requirements](#gpu-requirements)
+**Vulkan support is experimental in 0.2.1.post1.** See [GPU requirements](#gpu-requirements)
 for hardware and driver prerequisites. Training supports only `gpu_math="exact"`,
 the default.
 For `gpu_math="fast"`, use [CUDA](#cuda-training).

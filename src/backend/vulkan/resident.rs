@@ -622,7 +622,9 @@ impl Engine {
                 level.nodes[0][1] as usize,
             ));
         }
-        let terminal = self.external && level.depth + 1 == self.max_depth;
+        // The root can reserve a half-sized terminal bank for either source
+        // of gradients. Always validate its layout before the last dispatch.
+        let terminal = level.depth + 1 == self.max_depth;
         let bucket = block.bucket.and_then(|b| b.frontier(count));
         let (variant, tune) = self.programs.scoring.select(block.base_variant, bucket);
         let compact = terminal
